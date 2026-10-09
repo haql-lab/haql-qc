@@ -5,10 +5,12 @@ This is the issuer side. It holds the private key and therefore never ships
 inside the package -- it lives in this repository, and the wheel contains only
 the verifier. Keep it that way.
 
-The private key is read from ~/.haql-issuer/private.key and must never be
-committed, copied into the repo, or pasted into a chat. If it leaks, rotate
-the keypair: the public half is compiled into every published wheel, so
-rotating means every license you ever issued stops verifying.
+The private key is read from ~/.haql-license/private.key (the single canonical
+issuer keypair shared by all haql products; the C++ gate also defaults to this
+directory) and must never be committed, copied into the repo, or pasted into a
+chat. If it leaks, rotate the keypair: the public half is compiled into every
+published verifier, so rotating means every license you ever issued stops
+verifying.
 
 Usage
 -----
@@ -52,7 +54,7 @@ BUCKETS = {
     "reinstate": "reinstated",
 }
 
-KEY_DIR = Path(os.environ.get("HAQL_ISSUER_KEY_DIR", Path.home() / ".haql-issuer"))
+KEY_DIR = Path(os.environ.get("HAQL_ISSUER_KEY_DIR", Path.home() / ".haql-license"))
 PRIVATE_KEY = KEY_DIR / "private.key"
 
 def B64U(raw: bytes) -> str:
@@ -277,7 +279,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--registry",
         type=Path,
-        default=Path.home() / ".haql-issuer" / "revocations.json",
+        default=Path.home() / ".haql-license" / "revocations.json",
         help="revocation registry to append the nonce to (default: %(default)s)",
     )
     p.add_argument(

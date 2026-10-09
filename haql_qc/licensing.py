@@ -40,15 +40,17 @@ LICENSE_PREFIX = "HAQL1"
 
 # The ed25519 public key that verifies issued licenses.
 #
-# This is the public half of the issuer keypair held at ~/.haql-issuer/. The
-# private half never enters the repository, the wheel, or this process. Every
-# license token carries a nonce; see tools/haql_license.py to issue one.
+# This is the public half of the single canonical issuer keypair, shared by
+# every haql product and held at ~/.haql-license/ (seller side: private.key +
+# registry.json). The private half never enters the repository, the wheel, or
+# this process. Every license token carries a nonce; see tools/haql_license.py
+# to issue one.
 #
 # KEY ROTATION: replacing this value invalidates every license already issued
 # under the previous key, so rotate deliberately and keep the old public key
 # available for re-verification of historical audit reports.
 EMBEDDED_PUBLIC_KEY = bytes.fromhex(
-    "e04960825188a57cc0d8beb2cfca524119950a9d23aa8eef77613f2dc4ac7cbc"
+    "080f5a7d8d915a7c44d047bc97244deded5f6a8af277ec313652da217350c063"
 )
 
 TIERS = ("desktop", "team", "enterprise")
@@ -66,6 +68,27 @@ DEFAULT_LICENSE_PATHS = (
     Path.home() / ".config" / "haql" / "license.key",
     Path.home() / ".haql-license" / "license.key",
 )
+
+
+def get_hwid() -> str:
+    """Stable machine ID, byte-for-byte the same FNV-1a 64 algorithm as the
+    C++ gate (over /etc/machine-id, hostname fallback)."""
+    src = ""
+    for candidate in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            data = Path(candidate).read_text().strip()
+            if data:
+                src = data
+                break
+        except OSError:
+            continue
+    if not src:
+        src = os.environ.get("HOSTNAME", "unknown")
+    h = 1469598103934665603
+    for b in src.encode():
+        h ^= b
+        h = (h * 1099511628211) & ((1 << 64) - 1)
+    return "%016x" % h
 
 
 class LicenseError(Exception):
@@ -269,9 +292,8 @@ def parse_token(token: str) -> tuple[dict[str, Any], bytes, bytes]:
     signature = _b64url_decode(sig_b64)
     if len(signature) != 64:
         raise LicenseError(f"signature must be 64 bytes, got {len(signature)}")
-    # The issuer wrote the payload into a fixed-size buffer, so it can carry
-    # trailing NUL padding. The signed message is the JSON up to the first NUL.
-    message = raw.split(b"\x00", 1)[0]
+    # The signature covers the raw payload bytes exactly; nothing is stripped.
+    message = raw
     try:
         payload = json.loads(message.decode("utf-8"))
     except Exception as exc:  # noqa: BLE001
@@ -326,6 +348,15 @@ def verify_token(
             reason=f"unknown tier {tier!r}, expected one of {', '.join(TIERS)}",
         )
 
+    hwid = payload.get("hwid")
+    if hwid:
+        local = get_hwid()
+        if hwid != local:
+            return LicenseCheck(
+                valid=False,
+                reason=f"license HWID mismatch (bound to {hwid}, this host {local})",
+            )
+
     lic = License(
         company=company,
         tier=tier,
@@ -375,6 +406,25 @@ def find_license_text(explicit: str | Path | None = None) -> tuple[str | None, s
             return candidate.read_text(encoding="utf-8").strip(), str(candidate)
 
     return None, "none"
+
+
+def save_license_token(
+    token: str, path: str | Path | None = None
+) -> Path | None:
+    """Persist a license token on this machine for future runs to find.
+
+    Writes to ``DEFAULT_LICENSE_PATHS[0]`` unless ``path`` is given. Returns
+    the path written, or ``None`` when the write fails (read-only home, no
+    space); the caller should treat a failed save as "valid for this run
+    only", never as a license failure.
+    """
+    target = Path(path) if path is not None else Path(DEFAULT_LICENSE_PATHS[0])
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(token.strip() + "\n", encoding="utf-8")
+        return target
+    except OSError:
+        return None
 
 
 def check(

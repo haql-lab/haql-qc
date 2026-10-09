@@ -83,11 +83,9 @@ SEED = bytes(range(32))
 TEST_PUB = public_key(SEED)
 
 
-def mint(payload: dict, seed: bytes = SEED, *, pad_to: int | None = None) -> str:
+def mint(payload: dict, seed: bytes = SEED) -> str:
     raw = json.dumps(payload, separators=(",", ":")).encode()
-    if pad_to:
-        raw = raw + b"\x00" * (pad_to - len(raw))
-    sig = sign(seed, raw.split(b"\x00", 1)[0])
+    sig = sign(seed, raw)
     return f"HAQL1.{_b64url(raw)}.{_b64url(sig)}"
 
 
@@ -176,19 +174,30 @@ class TestValidLicense(unittest.TestCase):
         self.assertTrue(r.valid, r.reason)
         self.assertTrue(r.license.unlimited_seats)
 
-    def test_padded_payload_is_accepted(self):
-        """The issuer writes into a fixed buffer, so NUL padding is normal.
+    def test_exact_bytes_are_signed_and_nul_padding_is_rejected(self):
+        """The signed message is the exact payload bytes; nothing is stripped.
 
-        The real Volve-era registry contains a token padded to 235 bytes.
+        Formerly the verifier truncated at the first NUL to tolerate a
+        fixed-size issuer buffer. Padding is now part of the signed message:
+        a token with trailing NULs is rejected even when its signature
+        covers the padded bytes (the payload no longer parses), and a
+        signature over the stripped JSON no longer makes a padded token pass.
         """
-        token = mint(good_payload(), pad_to=256)
-        payload, msg, _ = parse_token(token)
-        self.assertLess(
-            len(msg), 256, "padding must be stripped from the signed message"
+        payload = good_payload()
+        raw_json = json.dumps(payload, separators=(",", ":")).encode()
+        raw_padded = raw_json + b"\x00" * (256 - len(raw_json))
+
+        padded_token = (
+            f"HAQL1.{_b64url(raw_padded)}.{_b64url(sign(SEED, raw_padded))}"
         )
-        r = verify_token(token, public_key=TEST_PUB)
-        self.assertTrue(r.valid, r.reason)
-        self.assertEqual(r.license.company, "Test Operator Ltd")
+        r = verify_token(padded_token, public_key=TEST_PUB)
+        self.assertFalse(r.valid, "NUL-padded payload must not parse as valid")
+
+        old_style = f"HAQL1.{_b64url(raw_padded)}.{_b64url(sign(SEED, raw_json))}"
+        r = verify_token(old_style, public_key=TEST_PUB)
+        self.assertFalse(
+            r.valid, "signature over stripped JSON must not accept padding"
+        )
 
     def test_days_remaining_and_expiry(self):
         r = verify_token(mint(good_payload(exp="2099-01-01")), public_key=TEST_PUB)
