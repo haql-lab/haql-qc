@@ -7,6 +7,7 @@ the input is never modified.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +16,7 @@ from . import __version__
 from ._version import RULESET_VERSION
 from .loader import LoadError, load_production_csv
 from .period import PeriodError, load_period_csv
-from .rules import RULES, RULE_META, run_all
+from .rules import RULE_META, RULES, run_all
 from .units import UNIT_TOKENS, normalise_unit_token
 
 
@@ -65,6 +66,72 @@ def _fail(msg: str, code: int = EXIT_USAGE) -> int:
     return code
 
 
+def _sign_and_write(report_path: Path, sign_key: str | None) -> int:
+    """Sign an existing report and write <report>.attest.json next to it."""
+    from . import attest
+
+    try:
+        seed = attest.resolve_sign_key(sign_key, "HAQL_ATTEST_SIGN_KEY")
+        out = attest.attest_file(report_path, seed, product="haql-qc")
+    except (attest.AttestError, ValueError) as e:
+        return _fail(str(e))
+    att = json.loads(out.read_text(encoding="utf-8"))
+    print(
+        f"attestation -> {out} (signed by key "
+        f"{att['public_key_sha256']})"
+    )
+    return 0
+
+
+def _check_license(
+    licensing, explicit=None, *, who: str = "haql-qc"
+) -> tuple[bool, str]:
+    """Run the license check, prompting for first-time activation when the
+    caller is on a real terminal and no valid license is found anywhere.
+
+    Returns (valid, description). The prompt is a convenience for a user who
+    just installed the package and ran ``haql-qc`` for the first time: a
+    valid pasted key is saved to the default location so the next run -- and
+    every run after that -- finds it without asking. Evaluation users press
+    Enter and continue; nothing here blocks an unlicensed run, because the
+    free evaluation tier stays the default unless ``--require-license`` turns
+    the gate on.
+
+    Non-interactive calls (CI, cron, pipes, ``this test suite``) never
+    prompt: ``input()`` would hang on a closed stdin, and scripting a paid
+    tool is expected to pass ``--license-file`` or ``$HAQL_LICENSE``.
+    """
+    result = licensing.check(explicit)
+    if result.valid or not sys.stdin.isatty():
+        return result.valid, result.reason
+
+    print(
+        f"haql-qc: no valid license found ({result.reason}).\n"
+        "Paste your license key (HAQL1.<payload>.<signature>), or press "
+        "Enter to continue in free evaluation mode: ",
+        end="",
+        flush=True,
+    )
+    try:
+        pasted = input()
+    except (EOFError, KeyboardInterrupt):
+        pasted = ""
+    token = (pasted or "").strip()
+    if not token:
+        print("(free evaluation mode)", flush=True)
+        return False, "no license entered; continuing in evaluation mode"
+
+    verified = licensing.verify_token(token)
+    if not verified.valid:
+        print(f"haql-qc: entered license rejected: {verified.reason}", flush=True)
+        return False, f"entered license rejected: {verified.reason}"
+
+    saved = licensing.save_license_token(token)
+    if saved is not None:
+        print(f"License saved to {saved}.", flush=True)
+    return True, "license activated for this run"
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog="haql-qc",
@@ -86,7 +153,12 @@ def main(argv: list[str] | None = None) -> int:
         help="name of the date column (default: date)",
     )
     p.add_argument("--report", "-r", default="audit.json", help="audit report path")
-    p.add_argument("--format", choices=["json", "jsonl"], default="json", help="report format")
+    p.add_argument(
+        "--format",
+        choices=["json", "jsonl"],
+        default="json",
+        help="report format",
+    )
     p.add_argument(
         "--rule",
         action="append",
@@ -104,7 +176,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument(
         "--sheet",
-        help="worksheet to read from an .xlsx workbook (default: the sheet with the most named columns)",
+        help=(
+            "worksheet to read from an .xlsx workbook "
+            "(default: the sheet with the most named columns)"
+        ),
     )
     p.add_argument(
         "--member",
@@ -125,7 +200,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--list-rules", action="store_true", help="print ruleset and exit")
     p.add_argument("--ceiling-oil", default=0, help="plausibility ceiling, oil rate")
-    p.add_argument("--ceiling-water", default=0, help="plausibility ceiling, water rate")
+    p.add_argument(
+        "--ceiling-water", default=0, help="plausibility ceiling, water rate"
+    )
     p.add_argument("--ceiling-gas", default=0, help="plausibility ceiling, gas rate")
     p.add_argument(
         "--declare-unit",
@@ -139,7 +216,11 @@ def main(argv: list[str] | None = None) -> int:
             "false unit into the audit record."
         ),
     )
-    p.add_argument("--fail-on", choices=["critical", "high", "medium", "low", "info", "never"], default="never")
+    p.add_argument(
+        "--fail-on",
+        choices=["critical", "high", "medium", "low", "info", "never"],
+        default="never",
+    )
     p.add_argument(
         "--granularity",
         choices=["daily", "period"],
@@ -150,8 +231,16 @@ def main(argv: list[str] | None = None) -> int:
             "row, for monthly exports that declare their own units."
         ),
     )
-    p.add_argument("--year-column", default="Year", help="year column when --granularity period")
-    p.add_argument("--month-column", default="Month", help="month column when --granularity period")
+    p.add_argument(
+        "--year-column",
+        default="Year",
+        help="year column when --granularity period",
+    )
+    p.add_argument(
+        "--month-column",
+        default="Month",
+        help="month column when --granularity period",
+    )
     p.add_argument(
         "--license-file",
         help=(
@@ -178,7 +267,89 @@ def main(argv: list[str] | None = None) -> int:
         action="version",
         version=f"%(prog)s {__version__} (ruleset {RULESET_VERSION})",
     )
+    p.add_argument(
+        "--generate-keypair",
+        action="store_true",
+        help=(
+            "generate a fresh attestation signing keypair and exit. Print the "
+            "seed once and store it where you keep long-term secrets; publish "
+            "public_key_sha256 for verifiers to --trust-key-hash."
+        ),
+    )
+    p.add_argument(
+        "--attest",
+        nargs="?",
+        const=True,
+        default=False,
+        metavar="FILE",
+        help=(
+            "sign a JSON audit report with an Ed25519 key and write "
+            "FILE.attest.json next to it. After a normal run, --attest with no "
+            "FILE signs the report just written; with --input absent it signs "
+            "an existing report (FILE, else --report, else --attested-file)."
+        ),
+    )
+    p.add_argument(
+        "--sign-key",
+        metavar="FILE",
+        help=(
+            "file holding the 64-hex Ed25519 signing seed for --attest. "
+            "Defaults to $HAQL_ATTEST_SIGN_KEY."
+        ),
+    )
+    p.add_argument(
+        "--verify",
+        metavar="ATTESTATION",
+        help=(
+            "verify an attestation against its report, offline (exit 0 ok, "
+            "1 if anything was tampered with). Honors --trust-key-hash and "
+            "--attested-file."
+        ),
+    )
+    p.add_argument(
+        "--attested-file",
+        help="report file to verify or attest when it is not next to the attestation",
+    )
+    p.add_argument(
+        "--trust-key-hash",
+        metavar="SHA256",
+        help=(
+            "only accept attestations signed by this public-key fingerprint "
+            "(64 hex). Publish the fingerprint; verifiers pin it."
+        ),
+    )
     args = p.parse_args(argv)
+
+    from . import attest as _attest_module
+
+    if args.generate_keypair:
+        import json as _json
+
+        print(_json.dumps(_attest_module.generate_keypair(), indent=2, sort_keys=True))
+        return 0
+
+    if args.verify:
+        import json as _json
+
+        check = _attest_module.verify(
+            args.verify,
+            report_path=args.attested_file,
+            trust_key_hash=args.trust_key_hash,
+        )
+        print(_json.dumps(check.summary(), indent=2, sort_keys=True))
+        return 0 if check.valid else 1
+
+    # Attest an existing report without running the ruleset. This is the
+    # operator-facing path for files produced earlier or by another haql tool:
+    # signing is operator-side and needs no license.
+    if args.attest is not False and not args.input:
+        if isinstance(args.attest, str):
+            target = Path(args.attest)
+        elif args.attested_file:
+            target = Path(args.attested_file)
+        else:
+            target = Path(args.report)
+        return _sign_and_write(target, args.sign_key)
 
     if args.license_status:
         import json as _json
@@ -195,16 +366,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.require_license:
         from . import licensing
 
-        result = licensing.check(args.license_file)
-        if not result.valid:
+        valid, _reason = _check_license(licensing, args.license_file)
+        if not valid:
             # result.reason already names the source when a token was found and
             # rejected. Appending "looked at" again just repeats it.
+            r = licensing.check(args.license_file)
             return _fail(
-                f"license required and not satisfied: {result.reason}. "
+                f"license required and not satisfied: {r.reason}. "
                 f"Set $HAQL_LICENSE, or pass --license-file. "
                 f"Searched: {[str(p) for p in licensing.DEFAULT_LICENSE_PATHS]}.",
                 code=EXIT_NO_LICENSE,
             )
+
+    # First-run activation on the default (evaluation) path: an interactive
+    # user who just installed the package gets the one-off "paste your key"
+    # prompt before the audit runs. Evaluation users press Enter and proceed;
+    # non-interactive callers are untouched.
+    if args.input and not (args.explain or args.convert):
+        from . import licensing as _activation
+
+        _valid, _reason = _check_license(_activation, args.license_file)
+        del _reason
 
     if args.list_rules:
         for rid in sorted(RULES):
@@ -230,7 +412,9 @@ def main(argv: list[str] | None = None) -> int:
                 well_column=args.well_column if args.well_column != "well_id" else None,
                 date_column=args.date_column if args.date_column != "date" else None,
                 year_column=args.year_column if args.year_column != "Year" else None,
-                month_column=args.month_column if args.month_column != "Month" else None,
+                month_column=(
+                    args.month_column if args.month_column != "Month" else None
+                ),
                 sheet=args.sheet,
                 member=args.member,
             )
@@ -272,7 +456,9 @@ def main(argv: list[str] | None = None) -> int:
                 well_column=args.well_column if args.well_column != "well_id" else None,
                 date_column=args.date_column if args.date_column != "date" else None,
                 year_column=args.year_column if args.year_column != "Year" else None,
-                month_column=args.month_column if args.month_column != "Month" else None,
+                month_column=(
+                    args.month_column if args.month_column != "Month" else None
+                ),
                 sheet=args.sheet,
                 member=args.member,
             )
@@ -383,9 +569,15 @@ def main(argv: list[str] | None = None) -> int:
     sev = s["by_severity"]
     print(f"rows={s['rows_read']} wells={s['wells_seen']} issues={s['issue_count']}")
     print(
-        "  critical={critical} high={high} medium={medium} low={low} info={info}".format(**sev)
+        "  critical={critical} high={high} medium={medium} "
+        "low={low} info={info}".format(**sev)
     )
     print(f"report -> {out}")
+
+    if args.attest is not False:
+        _rc = _sign_and_write(out, args.sign_key)
+        if _rc:
+            return _rc
 
     if args.fail_on != "never":
         order = ["critical", "high", "medium", "low", "info"]

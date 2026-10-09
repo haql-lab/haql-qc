@@ -93,6 +93,12 @@ def profile_columns(rows: list[Row], columns: list[str]) -> dict[str, ColumnProf
             p = prof.get(col)
             if p is None:
                 continue
+            parsed = r.values.get(col)
+            if parsed is not None:
+                # Already a number: no string-surgery needed to classify it.
+                p.nonempty += 1
+                p.parsed += 1
+                continue
             if is_null(v):
                 # Absent values carry no information about the column's type.
                 # Counting them would let a sparse numeric column fall below
@@ -100,8 +106,6 @@ def profile_columns(rows: list[Row], columns: list[str]) -> dict[str, ColumnProf
                 p.nulls += 1
                 continue
             p.nonempty += 1
-            if r.values.get(col) is not None:
-                p.parsed += 1
     for p in prof.values():
         if p.nonempty == 0:
             p.is_numeric = False
@@ -154,7 +158,12 @@ def normalise_date(value: Any) -> str | None:
     v = str(value).strip()
     if not v:
         return None
-    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d.%m.%Y", "%m/%d/%Y", "%d-%b-%Y", "%b %d %Y"):
+    if len(v) == 10 and v[4] == "-" and v[7] == "-":
+        try:
+            return _date(int(v[:4]), int(v[5:7]), int(v[8:10])).isoformat()
+        except ValueError:
+            return None
+    for fmt in ("%Y/%m/%d", "%d.%m.%Y", "%m/%d/%Y", "%d-%b-%Y", "%b %d %Y"):
         try:
             return datetime.strptime(v, fmt).date().isoformat()
         except ValueError:
@@ -198,9 +207,25 @@ def is_null(value: Any) -> bool:
 
 def parse_number(value: Any) -> float | None:
     """Parse a numeric cell, tolerating thousands separators and unit suffixes."""
-    if is_null(value):
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip()
+    else:
+        text = str(value).strip()
+    if not text:
         return None
-    cleaned = str(value).replace(",", "").replace(" ", "")
+    try:
+        parsed = float(text)
+        if parsed != parsed:
+            # The "nan" null token parses as a float; keep the old contract.
+            return None
+        return parsed
+    except ValueError:
+        pass
+    if text.lower() in NULL_TOKENS:
+        return None
+    cleaned = text.replace(",", "").replace(" ", "")
     for suffix in ("bbl/d", "stb/d", "bbl", "sm3/d", "m3/d", "sm3", "mcf/d", "%"):
         if cleaned.lower().endswith(suffix):
             cleaned = cleaned[: -len(suffix)]
@@ -240,6 +265,8 @@ def load_production_csv(
     rows: list[Row] = []
     wells: set[str] = set()
     columns: list[str] = []
+    prof: dict[str, ColumnProfile] = {}
+    memo: dict[str, tuple[float | None, bool]] = {}
 
     with open(path, newline="", encoding="utf-8-sig", errors="replace") as f:
         reader = csv.DictReader(f)
@@ -247,6 +274,7 @@ def load_production_csv(
             raise LoadError(f"empty file, no header: {path}")
         columns = [c.strip() for c in reader.fieldnames]
         reader.fieldnames = columns
+        prof = {c: ColumnProfile() for c in columns}
 
         if well_column not in columns:
             raise LoadError(f"missing required column '{well_column}'; found {columns}")
@@ -270,7 +298,7 @@ def load_production_csv(
             for k, v in raw.items():
                 if k is None:
                     continue
-                if isinstance(v, str) and len(v.encode()) > MAX_CELL_BYTES:
+                if isinstance(v, str) and len(v) * 4 > MAX_CELL_BYTES and len(v.encode()) > MAX_CELL_BYTES:
                     report.add(
                         _row_issue(
                             "QC000_CELL_OVERSIZE",
@@ -292,21 +320,46 @@ def load_production_csv(
                 wells.add(well)
 
             row = Row(line=line, raw=cleaned_raw, well_id=well, date=date)
+            identity = (well_column, date_column)
+            values = row.values
+            invalid = row.invalid_numeric
             for k, v in cleaned_raw.items():
-                if k in (well_column, date_column):
+                if k in identity:
                     continue
-                parsed = parse_number(v)
-                row.values[k] = parsed
+                entry = memo.get(v)
+                if entry is None:
+                    parsed = parse_number(v)
+                    entry = (parsed, is_null(v)) if parsed is None else (parsed, False)
+                    memo[v] = entry
+                parsed, missing = entry
+                values[k] = parsed
+                p = prof[k]
+                if parsed is not None:
+                    # Already a number: no string-surgery needed to classify it.
+                    p.nonempty += 1
+                    p.parsed += 1
+                    continue
+                if missing:
+                    # Absent values carry no information about the column's type.
+                    p.nulls += 1
+                    continue
+                p.nonempty += 1
                 # A declared null is not a finding. Only genuine text in a
                 # numeric column is, and the column test happens after the
                 # file is fully read.
-                if parsed is None and not is_null(v):
-                    row.invalid_numeric.add(k)
+                invalid.add(k)
             row.clean = dict(cleaned_raw)
 
             rows.append(row)
 
-    prof = profile_columns(rows, columns)
+    for p in prof.values():
+        if p.nonempty == 0:
+            p.is_numeric = False
+        elif p.nonempty < MIN_PROFILE_SAMPLES:
+            p.is_numeric = True
+        else:
+            p.is_numeric = p.parsed / p.nonempty >= NUMERIC_PARSE_THRESHOLD
+
     for r in rows:
         # Only flag text inside a column that is otherwise numeric. A label
         # column is not corrupt data, and QC003 on one buries the real hits.

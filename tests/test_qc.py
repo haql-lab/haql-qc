@@ -1239,5 +1239,150 @@ class TestLicenseCli(unittest.TestCase):
         self.assertEqual(block["expires"], "2001-01-01")
 
 
+class TestInteractiveLicenseActivation(unittest.TestCase):
+    """First-run activation prompt: user pastes a key, it is validated and
+    saved to the default location so later runs find it without asking."""
+
+    SEED = b"\x5a" * 32
+
+    def setUp(self):
+        import os
+
+        self._saved = {
+            k: os.environ.get(k) for k in ("HAQL_LICENSE", "HAQL_LICENSE_FILE")
+        }
+        os.environ.pop("HAQL_LICENSE", None)
+        os.environ.pop("HAQL_LICENSE_FILE", None)
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        import os
+
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        from haql_qc import licensing
+
+        # The saved key lands in the real default path when it is patched;
+        # run on a throwaway HOME so state never leaks into ~/.config/haql.
+        patched = licensing.DEFAULT_LICENSE_PATHS
+        for p in patched:
+            try:
+                p.unlink()
+            except FileNotFoundError:
+                pass
+
+    def _token(self, **over) -> str:
+        from tests.test_licensing import good_payload, mint
+
+        return mint(good_payload(**over), seed=self.SEED)
+
+    def _fake_tty(self, input_text: str):
+        import contextlib
+        import unittest.mock as mock
+
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+
+        @contextlib.contextmanager
+        def _ctx():
+            with mock.patch("haql_qc.cli.sys.stdin", stdin), mock.patch(
+                "haql_qc.cli.input", side_effect=[input_text]
+            ):
+                yield
+
+        return _ctx()
+
+    def _run(self, *args) -> tuple[int, str]:
+        import contextlib
+        import io
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            code = cli_main(list(args))
+        return code, buf.getvalue()
+
+    def _patched_defaults(self):
+        import contextlib
+        import unittest.mock as mock
+        from tempfile import TemporaryDirectory
+
+        from haql_qc import licensing
+        from tests.test_licensing import public_key
+
+        @contextlib.contextmanager
+        def _ctx():
+            base = TemporaryDirectory()
+            patched = tuple(
+                Path(base.name) / f"license_{i}.key" for i in range(2)
+            )
+            with mock.patch.object(
+                licensing, "DEFAULT_LICENSE_PATHS", patched
+            ), mock.patch.object(
+                licensing, "EMBEDDED_PUBLIC_KEY", public_key(self.SEED)
+            ):
+                yield patched
+            base.cleanup()
+
+        return _ctx()
+
+    def test_first_run_prompts_and_saves_pasted_key(self):
+        csv = self.tmp / "d.csv"
+        csv.write_text("well_id,date,oil\nW-1,2020-01-01,10\n", encoding="utf-8")
+        with self._patched_defaults() as default_paths, self._fake_tty(
+            self._token()
+        ):
+            out = self.tmp / "out.json"
+            code, out_txt = self._run("-i", str(csv), "-r", str(out))
+            self.assertEqual(code, 0, out_txt)
+            self.assertIn("License saved", out_txt)
+            self.assertTrue(default_paths[0].exists())
+            self.assertTrue(
+                default_paths[0].read_text(encoding="utf-8").startswith("HAQL1.")
+            )
+
+    def test_entering_an_invalid_key_is_rejected_and_still_runs(self):
+        csv = self.tmp / "d.csv"
+        csv.write_text("well_id,date,oil\nW-1,2020-01-01,10\n", encoding="utf-8")
+        with self._patched_defaults() as default_paths, self._fake_tty(
+            "HAQL1.junk.garbage"
+        ):
+            out = self.tmp / "out.json"
+            code, out_txt = self._run("-i", str(csv), "-r", str(out))
+            self.assertEqual(code, 0, out_txt)
+            self.assertIn("rejected", out_txt)
+            self.assertFalse(default_paths[0].exists())
+
+    def test_pressing_enter_continues_in_evaluation_mode(self):
+        csv = self.tmp / "d.csv"
+        csv.write_text("well_id,date,oil\nW-1,2020-01-01,10\n", encoding="utf-8")
+        with self._patched_defaults() as default_paths, self._fake_tty(""):
+            out = self.tmp / "out.json"
+            code, out_txt = self._run("-i", str(csv), "-r", str(out))
+            self.assertEqual(code, 0, out_txt)
+            self.assertIn("evaluation mode", out_txt)
+            self.assertFalse(default_paths[0].exists())
+
+    def test_non_interactive_never_prompts(self):
+        import unittest.mock as mock
+
+        csv = self.tmp / "d.csv"
+        csv.write_text("well_id,date,oil\nW-1,2020-01-01,10\n", encoding="utf-8")
+        with self._patched_defaults() as default_paths, mock.patch(
+            "haql_qc.cli.sys.stdin",
+            mock.Mock(isatty=lambda: False),
+        ), mock.patch(
+            "haql_qc.cli.input",
+            side_effect=AssertionError("must not prompt"),
+        ):
+            out = self.tmp / "out.json"
+            code, out_txt = self._run("-i", str(csv), "-r", str(out))
+            self.assertEqual(code, 0, out_txt)
+            self.assertNotIn("Paste your license", out_txt)
+            self.assertFalse(default_paths[0].exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

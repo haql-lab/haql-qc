@@ -13,6 +13,7 @@ import re
 from collections import Counter, defaultdict
 from datetime import date as _date
 from datetime import timedelta
+from functools import lru_cache
 from statistics import median
 from typing import Callable, Iterable
 
@@ -490,6 +491,28 @@ def _per_well_medians(rows: Iterable[Row]) -> dict[tuple[str, str], float]:
     return {k: median(vals) for k, vals in acc.items() if vals}
 
 
+@lru_cache(maxsize=None)
+def _uptime_column(columns: tuple[str, ...]) -> str | None:
+    """Which column in a row carries the uptime signal, by name alone.
+
+    The selection is a pure function of the column set, so it is inferred once
+    per file instead of re-walking every column of every row. Volve's monthly
+    export writes ``On Stream`` with a space; spacing and case do not matter.
+    """
+    lower = {c: c.lower() for c in columns}
+    for col, c in lower.items():
+        if "days_on" in c or c in ("days", "day_count"):
+            return col
+    exact = ("on_stream_hrs", "onstream_hours", "uptime", "uptime_hrs", "hours")
+    for col, c in lower.items():
+        if c in exact:
+            return col
+    for col, c in lower.items():
+        if "stream" in c or "on_hrs" in c or "uptime" in c:
+            return col
+    return None
+
+
 def _uptime(r: Row) -> tuple[str | None, float | None]:
     """The row's uptime column and value, across naming conventions.
 
@@ -505,24 +528,11 @@ def _uptime(r: Row) -> tuple[str | None, float | None]:
     monthly export writes ``On Stream`` with a space and no unit suffix, and
     that is the well's uptime for the month.
     """
-    days_col = days_val = None
-    for col, v in r.values.items():
-        if "days_on" in col.lower() or col.lower() in ("days", "day_count"):
-            days_col, days_val = col, v
-            break
-    if days_col is not None:
-        return days_col, days_val
-
-    # Hours convention: exact names first, then the looser substring test.
-    exact = ("on_stream_hrs", "onstream_hours", "uptime", "uptime_hrs", "hours")
-    for col, v in r.values.items():
-        if col.lower() in exact:
-            return col, v
-    for col, v in r.values.items():
-        c = col.lower()
-        if "stream" in c or "on_hrs" in c or "uptime" in c:
-            return col, v
-    return None, None
+    col = _uptime_column(tuple(r.values))
+    if col is None:
+        return None, None
+    v = r.values[col]
+    return col, v
 
 
 @rule("QC015_IMPLAUSIBLE_RATE", description="Rate exceeds physical plausibility ceiling", default_severity=Severity.MEDIUM)
@@ -695,6 +705,7 @@ def r016_cumulate_jump(
 # ----------------------------------------------------------------- helpers
 
 
+@lru_cache(maxsize=None)
 def _is_cumulative(column: str) -> bool:
     return "cum" in column.lower()
 
@@ -740,6 +751,7 @@ def _is_rate_column(column: str) -> bool:
     return False
 
 
+@lru_cache(maxsize=None)
 def _column_tokens(column: str) -> set[str]:
     """Split a column name into lowercase alphanumeric tokens.
 
@@ -771,6 +783,7 @@ _INJECTION_TOKENS = {
 }
 
 
+@lru_cache(maxsize=None)
 def _rate_kind(column: str) -> str | None:
     """Which fluid a column reports, or ``None`` if it does not say.
 
@@ -799,6 +812,7 @@ def _rate_kind(column: str) -> str | None:
     return None
 
 
+@lru_cache(maxsize=None)
 def _is_injection(column: str) -> bool:
     """True when the column reports an injected rather than produced volume.
 
@@ -919,6 +933,7 @@ def _unit_for(
     return vol
 
 
+@lru_cache(maxsize=None)
 def _volume_unit(column: str) -> str | None:
     """Unit the column name *explicitly* declares, or ``None``.
 
@@ -937,6 +952,7 @@ def _volume_unit(column: str) -> str | None:
     return longest[1] if longest else None
 
 
+@lru_cache(maxsize=None)
 def _is_interval(column: str) -> bool:
     """True when the column name asserts a per-day rate."""
     c = column.lower()

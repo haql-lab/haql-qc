@@ -46,8 +46,8 @@ so you can read exactly what the tool does to your production data, and running
 it requires a license key issued by the vendor. To use it:
 
 ```bash
-haql-qc --license-status           # checks $HAQL_LICENSE, then ~/.haql/license.key
-export HAQL_LICENSE='HAQL1....'    # or write the token to ~/.haql/license.key
+haql-qc --license-status           # checks $HAQL_LICENSE, then ~/.config/haql/license.key
+export HAQL_LICENSE='HAQL1....'    # or write the token to ~/.config/haql/license.key
 haql-qc --require-license -i production.csv -r audit.json
 ```
 
@@ -252,8 +252,9 @@ haql-qc --license-status --license-file /path/to/license.key
 ```
 
 Discovery order is `--license-file`, then `$HAQL_LICENSE_FILE`, then
-`$HAQL_LICENSE` (the token itself), then `~/.haql/license.key` and
-`~/.haql-license/license.key`.
+`$HAQL_LICENSE` (the token itself), then `~/.config/haql/license.key` and
+`~/.haql-license/license.key`. `~/.haql/` is deliberately not searched: that
+path belongs to an unrelated tool.
 
 To require a license:
 
@@ -312,6 +313,38 @@ rule changes what it fires on or claims — `QC010` gaining produced water,
 `QC015` gaining unit conversion, and `QC014`'s message learning to tell an
 injected row from a produced one.
 
+## Attestation — signed, tamper-evident reports
+
+Every table this tool produces is a claim. The attestation feature lets you
+sign the report so a regulator, counterparty, or your future self can prove —
+offline, with no replay of the simulation — that the report is exactly what
+this tool produced and nothing was edited in between.
+
+```bash
+# 1. Generate a signer keypair once (keep seed.key private)
+haql-qc --generate-keypair > keypair.txt
+grep "^seed" keypair.txt | awk '{print $NF}' > seed.key
+
+# 2. Run and sign in one pass
+haql-qc -i production.csv -r audit.json --attest --sign-key seed.key
+
+# 3. Anyone can verify against the published key hash
+haql-qc --verify audit.json.attest.json --trust-key-hash <public_key_sha256>
+```
+
+Notes:
+
+- `--sign-key FILE` takes a 64-hex seed; the key may also come from the
+  `HAQL_QC_SIGN_KEY` environment variable. Missing key with `--attest` is an
+  exit-2 usage error.
+- The seed is the private key. It is only ever read and never written, logged,
+  or exported.
+- The attestation signs the report file hash **and** a root hash covering every
+  finding, so any edit to any single issue breaks verification.
+- `--bundle out.zip` packs report + attestation into a deterministic zip
+  (`MANIFEST.json` lists each member's sha256) — byte-identical for identical
+  inputs.
+
 ## Library use
 
 ```python
@@ -352,8 +385,11 @@ uv venv && uv pip install -e ".[dev]"
 python -m unittest discover -s tests -v
 ```
 
-61 tests. All offline; no network calls, no fixtures from the internet.
+237 tests. All offline; no network calls, no fixtures from the internet.
 
 ## License
 
-Apache-2.0
+Proprietary, source-available. See [`LICENSE`](LICENSE).
+
+A full narrative guide to what the tool does, how its rules behave, and how to
+read its output is in [`docs/NOTEBOOKLM_GUIDE.md`](docs/NOTEBOOKLM_GUIDE.md).
