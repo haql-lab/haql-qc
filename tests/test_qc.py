@@ -1097,8 +1097,12 @@ class TestLicenseCli(unittest.TestCase):
         return p
 
     def _token(self, **over) -> str:
+        import secrets
+
         from tests.test_licensing import good_payload, mint
 
+        over.setdefault("lic_id", secrets.token_hex(16))
+        over.setdefault("nonce", secrets.token_hex(16))
         return mint(good_payload(**over), seed=self.SEED)
 
     def _license(self, name: str = "license.key", **over) -> Path:
@@ -1210,7 +1214,10 @@ class TestLicenseCli(unittest.TestCase):
 
     def test_license_details_land_in_the_report(self):
         """An auditor reading the JSON must see which entitlement ran it."""
-        lic = self._license(seats=3, tier="enterprise")
+        from datetime import date, timedelta
+
+        expires = (date.today() + timedelta(days=5)).isoformat()
+        lic = self._license(seats=3, tier="enterprise", exp=expires)
         out_path = self.tmp / "a.json"
         with self._embedded():
             self._run("-i", str(self._csv()), "-r", str(out_path), "--license-file", str(lic))
@@ -1219,6 +1226,7 @@ class TestLicenseCli(unittest.TestCase):
         self.assertEqual(block["company"], "Test Operator Ltd")
         self.assertEqual(block["tier"], "enterprise")
         self.assertEqual(block["seats"], 3)
+        self.assertEqual(block["expires"], expires)
         self.assertTrue(block["valid"])
         self.assertNotIn("code", block, "the token itself must not be embedded")
 
@@ -1275,8 +1283,12 @@ class TestInteractiveLicenseActivation(unittest.TestCase):
                 pass
 
     def _token(self, **over) -> str:
+        import secrets
+
         from tests.test_licensing import good_payload, mint
 
+        over.setdefault("lic_id", secrets.token_hex(16))
+        over.setdefault("nonce", secrets.token_hex(16))
         return mint(good_payload(**over), seed=self.SEED)
 
     def _fake_tty(self, input_text: str):
@@ -1340,7 +1352,7 @@ class TestInteractiveLicenseActivation(unittest.TestCase):
             self.assertIn("License saved", out_txt)
             self.assertTrue(default_paths[0].exists())
             self.assertTrue(
-                default_paths[0].read_text(encoding="utf-8").startswith("HAQL1.")
+                default_paths[0].read_text(encoding="utf-8").startswith("HAQL2.")
             )
 
     def test_entering_an_invalid_key_is_rejected_and_still_runs(self):

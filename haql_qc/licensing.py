@@ -1,16 +1,41 @@
-"""Signed license verification for commercial builds.
+"""Signed, product-scoped license verification for commercial builds.
 
-A ``HAQL1`` license is three base64url segments::
+A ``HAQL2`` license is three base64url segments::
 
-    HAQL1.<payload>.<signature>
+    HAQL2.<payload>.<signature>
 
-The payload is a small JSON object naming the customer, the tier, the seat
-count, and an expiry date. The signature is Ed25519 over the exact payload
-bytes, checked against the public key compiled into this package.
+The payload is compact JSON naming the version, the products it covers, the
+customer, tier, seat count, expiry, and a stable license id. The signature is
+Ed25519 over the exact payload bytes, checked against the public key compiled
+into this package.
 
 Why the signature matters: without it, a license is just a string the customer
-edits. With it, editing the expiry produces a token that fails to verify, and
-the failure is specific enough to act on.
+edits. With it, editing the expiry or adding a product produces a token that
+fails to verify, and the failure is specific enough to act on.
+
+HAQL1 tokens (universal, no product scope) are no longer accepted. A v1 token
+is refused at parse time with a pointer to the HAQL2 format.
+
+Product scope
+-------------
+A token grants access to the product ids in ``prods`` and to nothing else.
+haql-qc checks its own id, haql-closeout checks ``closeout``, haql-45q checks
+``45q``, and the compiled gate checks ``c``. A token minted for one product
+does not open another. Future products (``rs``) need only a new entry in
+``PRODUCTS``.
+
+Seats
+-----
+``desktop``: one seat on one device.
+``team``: two to ten seats (``seats``), each a distinct device.
+``enterprise``: unlimited seats (``seats`` 0) or a licensed positive count.
+
+Node-locked tokens (non-empty ``hwids``) are bound to exactly those device
+ids and are enforced regardless of machine. Unbound tokens self-bind on first
+use: the first device that validates the token consumes a seat, recorded in
+``~/.config/haql/seat-bindings.json``, up to the licensed count. Seat
+accounting is offline; the issuer's registry is the source of truth and a
+caller that holds it can also check ``check_revocations``.
 
 What an offline check cannot do
 -------------------------------
@@ -22,7 +47,9 @@ pretend otherwise. ``check_revocations`` is provided for callers that do have
 a registry available.
 
 Nothing here is secret. The public key ships in the wheel, which is what makes
-verification possible without a network call.
+verification possible without a network call. Enforcement strength comes from
+signatures, not from hiding the verifier; obfuscation belongs in the compiled
+gate, not here.
 """
 
 from __future__ import annotations
@@ -31,12 +58,15 @@ import base64
 import hashlib
 import json
 import os
+import secrets
+import tempfile
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any
 
-LICENSE_PREFIX = "HAQL1"
+LICENSE_PREFIX = "HAQL2"
+LICENSE_VERSION = 2
 
 # The ed25519 public key that verifies issued licenses.
 #
@@ -55,6 +85,34 @@ EMBEDDED_PUBLIC_KEY = bytes.fromhex(
 
 TIERS = ("desktop", "team", "enterprise")
 
+# Product ids a HAQL2 token may scope to. Keys are short ids used inside the
+# token and by each product's gate; values are the human/product names.
+PRODUCTS = {
+    "qc": "haql-qc",
+    "closeout": "haql-closeout",
+    "45q": "haql-45q",
+    "rs": "haql-rs",
+    "c": "haql-c",
+}
+PRODUCT_IDS = tuple(PRODUCTS)
+DEFAULT_PRODUCT = "qc"
+
+# Seats are capped per tier. desktop is exactly one seat; team is two to ten.
+# enterprise has no cap (0 means unlimited).
+MAX_SEATS = {"desktop": 1, "team": 10}
+
+# A token is a paste-able string. Anything bigger is not a license.
+MAX_TOKEN_BYTES = 8192
+
+# HWID / device-id shape: 16 lowercase hex chars (FNV-1a 64, as the C++ gate).
+HWID_HEX_LEN = 16
+# nonce / lic_id: 16 random bytes as 32 lowercase hex chars.
+ID_HEX_LEN = 32
+
+# Clock rollback grace: a wall clock set back more than this many days behind
+# the longest licence expiry this host has already seen is treated as tampering.
+CLOCK_GRACE_DAYS = 7
+
 LICENSE_ENV_VAR = "HAQL_LICENSE"
 LICENSE_PATH_ENV_VAR = "HAQL_LICENSE_FILE"
 
@@ -64,10 +122,24 @@ LICENSE_PATH_ENV_VAR = "HAQL_LICENSE_FILE"
 # that drops files into a shared dot-directory will eventually collide with
 # another tool that owns the same name, and the symptom will look like a corrupt
 # license rather than a namespace clash.
+HAQL_CONFIG_DIR = Path.home() / ".config" / "haql"
 DEFAULT_LICENSE_PATHS = (
-    Path.home() / ".config" / "haql" / "license.key",
+    HAQL_CONFIG_DIR / "license.key",
     Path.home() / ".haql-license" / "license.key",
 )
+DEVICE_CONFIG_PATH = HAQL_CONFIG_DIR / "device.json"
+SEAT_BINDINGS_PATH = HAQL_CONFIG_DIR / "seat-bindings.json"
+LICENSE_STATE_PATH = HAQL_CONFIG_DIR / "license-state.json"
+
+# sha256 of this file's bytes, pinned after the module is finalised so a local
+# edit to the verifier (raising seats, skipping checks, weakening parsing) is
+# detected. Set to "" while the module is under development. Override the check
+# for a deployment with HAQL_VERIFY_SELF=0.
+SELF_SHA256 = "b95088a063fdc8d86c159843435bb222c00dfefbc15c7507bf6100641b049add"
+
+_HWID_FNV_OFFSET = 1469598103934665603
+_HWID_FNV_PRIME = 1099511628211
+_MODULE_TAMPERED = False
 
 
 def get_hwid() -> str:
@@ -84,11 +156,46 @@ def get_hwid() -> str:
             continue
     if not src:
         src = os.environ.get("HOSTNAME", "unknown")
-    h = 1469598103934665603
+    h = _HWID_FNV_OFFSET
     for b in src.encode():
         h ^= b
-        h = (h * 1099511628211) & ((1 << 64) - 1)
+        h = (h * _HWID_FNV_PRIME) & ((1 << 64) - 1)
     return "%016x" % h
+
+
+def get_device_id() -> str:
+    """Per-device identity for seat binding, generated on first use.
+
+    The id is a hash of the machine HWID plus a per-install random salt,
+    persisted at ``~/.config/haql/device.json`` so it is stable across runs of
+    every haql product on this machine. Deleting that file re-registers the
+    device under a fresh id.
+    """
+    override = (os.environ.get("HAQL_DEVICE_ID") or "").strip().lower()
+    if _is_hex(override, 32):
+        return override
+    try:
+        raw = json.loads(DEVICE_CONFIG_PATH.read_text(encoding="utf-8"))
+        device_id = str(raw.get("device_id", ""))
+        if len(device_id) == 32 and all(c in "0123456789abcdef" for c in device_id):
+            return device_id
+    except (OSError, json.JSONDecodeError):
+        pass
+    salt = secrets.token_hex(16)
+    device_id = hashlib.sha256((get_hwid() + ":" + salt).encode()).hexdigest()[:32]
+    try:
+        DEVICE_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        DEVICE_CONFIG_PATH.write_text(
+            json.dumps(
+                {"device_id": device_id, "hwid": get_hwid(), "salt": salt},
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    return device_id
 
 
 class LicenseError(Exception):
@@ -192,6 +299,106 @@ def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
 
 
 # --------------------------------------------------------------------------
+# Device / seat / clock state
+# --------------------------------------------------------------------------
+
+
+def _is_hex(text: str, length: int) -> bool:
+    return len(text) == length and all(c in "0123456789abcdef" for c in text)
+
+
+def _load_json(path: Path) -> dict[str, Any]:
+    try:
+        blob = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return blob if isinstance(blob, dict) else {}
+
+
+def _atomic_write(path: Path, blob: dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + "-")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(blob, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def load_seat_bindings() -> dict[str, dict[str, str]]:
+    """Return {lic_id: {device_id: iso-date}} seat bindings for unbound tokens."""
+    raw = _load_json(SEAT_BINDINGS_PATH)
+    return raw.get("seat_bindings", {}) if isinstance(raw, dict) else {}
+
+
+def bind_seat(lic: "License", device_id: str, today: date | None = None) -> bool:
+    """Record that ``device_id`` consumes one seat of ``lic``. Best effort."""
+    bindings = load_seat_bindings()
+    device_day = (today or date.today()).isoformat()
+    bindings.setdefault(lic.lic_id, {}).setdefault(device_id, device_day)
+    _atomic_write(SEAT_BINDINGS_PATH, {"seat_bindings": bindings})
+    return bindings[lic.lic_id][device_id] == device_day
+
+
+def seat_resolution(
+    lic: "License", device_id: str, bindings: dict[str, dict[str, str]]
+) -> tuple[bool, str]:
+    """Pure seat decision for ``lic`` on ``device_id``.
+
+    Node-locked licenses are granted only to listed devices. Unbound licenses
+    self-bind: desktop consumes its single seat, team consumes one seat per
+    device up to ``seats``, enterprise is never seat-limited.
+    """
+    if lic.hwids:
+        if device_id in lic.hwids:
+            return True, "device is node-locked in this license"
+        bound = ", ".join(lic.hwids)
+        return False, f"device is not a licensed seat (license locked to {bound})"
+    if lic.unlimited_seats:
+        return True, "unlimited seats"
+    seats_for_lic = bindings.get(lic.lic_id, {})
+    if device_id in seats_for_lic:
+        return True, "seat already bound to this device"
+    if len(seats_for_lic) >= lic.seats:
+        on = ", ".join(sorted(seats_for_lic))
+        return False, f"all {lic.seats} seat(s) consumed (bound: {on})"
+    return True, f"seat available ({len(seats_for_lic) + 1} of {lic.seats})"
+
+
+def clock_rollback_detected(
+    lic: "License", today: date | None = None, state: dict[str, Any] | None = None
+) -> bool:
+    """True when this host already saw a licence on ``lic`` until a later date
+    than today's wall clock allows (minus grace)."""
+    max_exp = (state or load_license_state()).get("max_exp", {})
+    recorded = max_exp.get(lic.lic_id)
+    if not recorded:
+        return False
+    try:
+        seen = date.fromisoformat(str(recorded))
+    except ValueError:
+        return False
+    now = today or date.today()
+    return (seen - now).days > CLOCK_GRACE_DAYS
+
+
+def load_license_state() -> dict[str, Any]:
+    return _load_json(LICENSE_STATE_PATH)
+
+
+def record_expiry(lic: "License") -> None:
+    """Persist the furthest expiry seen for ``lic`` so clock rollback shows."""
+    state = load_license_state()
+    max_exp = state.setdefault("max_exp", {})
+    if isinstance(max_exp, dict):
+        prior = max_exp.get(lic.lic_id, "")
+        if prior is None or lic.expires > str(prior):
+            max_exp[lic.lic_id] = lic.expires
+    _atomic_write(LICENSE_STATE_PATH, state)
+
+
+# --------------------------------------------------------------------------
 # License parsing
 # --------------------------------------------------------------------------
 
@@ -215,11 +422,19 @@ class License:
     expires: str
     issuer: str
     nonce: str
+    lic_id: str
+    products: tuple[str, ...] = ()
+    hwids: tuple[str, ...] = ()
     payload: dict[str, Any] = field(default_factory=dict)
+    version: int = LICENSE_VERSION
 
     @property
     def unlimited_seats(self) -> bool:
         return self.seats <= 0
+
+    @property
+    def node_locked(self) -> bool:
+        return bool(self.hwids)
 
     @property
     def expiry_date(self) -> date | None:
@@ -227,6 +442,9 @@ class License:
             return date.fromisoformat(self.expires)
         except ValueError:
             return None
+
+    def covers_product(self, product: str) -> bool:
+        return product in self.products
 
     def days_remaining(self, today: date | None = None) -> int | None:
         exp = self.expiry_date
@@ -255,35 +473,47 @@ class LicenseCheck:
             "valid": self.valid,
             "source": self.source,
             "reason": self.reason,
+            "format": LICENSE_PREFIX,
             # Fingerprinting the key lets a support conversation start by
             # answering "which build am I running, and which key does it
             # trust" without exchanging any secret material.
             "public_key_sha256": hashlib.sha256(EMBEDDED_PUBLIC_KEY).hexdigest(),
         }
         if self.license is not None:
-            out["company"] = self.license.company
-            out["tier"] = self.license.tier
-            out["seats"] = self.license.seats
-            out["expires"] = self.license.expires
-            out["nonce"] = self.license.nonce
-            out["days_remaining"] = self.license.days_remaining()
+            lic = self.license
+            out["company"] = lic.company
+            out["tier"] = lic.tier
+            out["seats"] = lic.seats
+            out["products"] = list(lic.products)
+            out["expires"] = lic.expires
+            out["nonce"] = lic.nonce
+            out["lic_id"] = lic.lic_id
+            out["node_locked"] = lic.node_locked
+            out["days_remaining"] = lic.days_remaining()
         return out
 
 
 def parse_token(token: str) -> tuple[dict[str, Any], bytes, bytes]:
-    """Split a HAQL1 token into (payload dict, raw payload bytes, signature).
+    """Split a HAQL2 token into (payload dict, raw payload bytes, signature).
 
     The raw bytes are returned as well as the parsed dict because the signature
     covers the bytes, not the parse. Re-serialising the dict would change
     spacing and break verification.
     """
     token = token.strip()
+    if len(token) > MAX_TOKEN_BYTES:
+        raise LicenseError(f"license token too long ({len(token)} bytes)")
     parts = token.split(".")
     if len(parts) != 3:
         raise LicenseError(
             f"malformed license, expected {LICENSE_PREFIX}.<payload>.<signature>"
         )
     prefix, payload_b64, sig_b64 = parts
+    if prefix == "HAQL1":
+        raise LicenseError(
+            "HAQL1 licenses are no longer accepted; obtain a HAQL2 license "
+            "(format HAQL2.<payload>.<signature>)"
+        )
     if prefix != LICENSE_PREFIX:
         raise LicenseError(
             f"unknown license format {prefix!r}, expected {LICENSE_PREFIX}"
@@ -292,6 +522,8 @@ def parse_token(token: str) -> tuple[dict[str, Any], bytes, bytes]:
     signature = _b64url_decode(sig_b64)
     if len(signature) != 64:
         raise LicenseError(f"signature must be 64 bytes, got {len(signature)}")
+    if len(raw) > MAX_TOKEN_BYTES:
+        raise LicenseError(f"license payload too large ({len(raw)} bytes)")
     # The signature covers the raw payload bytes exactly; nothing is stripped.
     message = raw
     try:
@@ -309,16 +541,144 @@ def _require(payload: dict[str, Any], key: str) -> Any:
     return payload[key]
 
 
+def _validated_products(payload: dict[str, Any]) -> list[str]:
+    prods = _require(payload, "prods")
+    if not isinstance(prods, list) or not prods:
+        raise LicenseError("license payload field 'prods' must be a non-empty list")
+    out: list[str] = []
+    for entry in prods:
+        if not isinstance(entry, str) or not entry:
+            raise LicenseError("license payload field 'prods' must be product ids")
+        if entry not in PRODUCT_IDS:
+            raise LicenseError(
+                f"unknown product {entry!r} in license; "
+                f"known products: {', '.join(PRODUCT_IDS)}"
+            )
+        if entry not in out:
+            out.append(entry.lower())
+    return out
+
+
+def _validated_hwids(payload: dict[str, Any], tier: str, seats: int) -> list[str]:
+    raw = payload.get("hwids", [])
+    if not isinstance(raw, list):
+        raise LicenseError("license payload field 'hwids' must be a list")
+    hwids: list[str] = []
+    for entry in raw:
+        if not isinstance(entry, str) or not _is_hex(entry.lower(), HWID_HEX_LEN):
+            raise LicenseError(
+                f"license payload field 'hwids' must hold {HWID_HEX_LEN}-char hex ids"
+            )
+        entry = entry.lower()
+        if entry not in hwids:
+            hwids.append(entry)
+    limit = MAX_SEATS.get(tier)
+    if limit is not None and hwids and len(hwids) > limit:
+        raise LicenseError(
+            f"tier {tier!r} allows at most {limit} bound device(s), "
+            f"token has {len(hwids)}"
+        )
+    if tier == "team" and hwids and seats > 0 and len(hwids) > seats:
+        raise LicenseError(
+            f"token binds {len(hwids)} device(s) but only {seats} seat(s) licensed"
+        )
+    return hwids
+
+
+def _validated_seats(payload: dict[str, Any], tier: str) -> int:
+    seats = _require(payload, "seats")
+    if not isinstance(seats, int) or isinstance(seats, bool):
+        raise LicenseError("license payload field 'seats' must be an integer")
+    if tier == "desktop" and seats != 1:
+        raise LicenseError("tier 'desktop' licenses exactly one seat")
+    if tier == "team" and not (2 <= seats <= MAX_SEATS["team"]):
+        raise LicenseError(
+            f"tier 'team' licenses between 2 and {MAX_SEATS['team']} seats, "
+            f"got {seats}"
+        )
+    if tier == "enterprise" and seats < 0:
+        raise LicenseError("tier 'enterprise' seats must be 0 or positive")
+    return seats
+
+
+def _validated_license(payload: dict[str, Any]) -> License:
+    version = _require(payload, "v")
+    if version != LICENSE_VERSION:
+        raise LicenseError(
+            f"unsupported license version {version!r}; expected {LICENSE_VERSION}"
+        )
+    company = str(_require(payload, "comp"))
+    tier = str(_require(payload, "tier"))
+    expires = str(_require(payload, "exp"))
+    issuer = str(_require(payload, "iss"))
+    nonce = str(_require(payload, "nonce"))
+    lic_id = str(_require(payload, "lic_id"))
+
+    if not _is_hex(nonce.lower(), ID_HEX_LEN):
+        raise LicenseError(f"license payload field 'nonce' must be {ID_HEX_LEN} hex")
+    if not _is_hex(lic_id.lower(), ID_HEX_LEN):
+        raise LicenseError(
+            f"license payload field 'lic_id' must be {ID_HEX_LEN} hex"
+        )
+
+    if tier not in TIERS:
+        raise LicenseError(
+            f"unknown tier {tier!r}, expected one of {', '.join(TIERS)}"
+        )
+    seats = _validated_seats(payload, tier)
+    products = _validated_products(payload)
+    hwids = _validated_hwids(payload, tier, seats)
+
+    return License(
+        company=company,
+        tier=tier,
+        seats=seats,
+        expires=expires,
+        issuer=issuer,
+        nonce=nonce.lower(),
+        lic_id=lic_id.lower(),
+        products=tuple(products),
+        hwids=tuple(hwids),
+        payload=payload,
+        version=int(payload["v"]),
+    )
+
+
+def _self_check() -> bool:
+    """True when the running verifier file matches its pinned hash.
+
+    The hash covers every line except the ``SELF_SHA256`` assignment itself,
+    so setting the constant cannot break the check it protects. A local edit
+    that eases seats, skips a check, or loosens parsing changes the remaining
+    bytes and fails verification with a reason an operator can act on.
+    """
+    if not SELF_SHA256 or os.environ.get("HAQL_VERIFY_SELF", "1") != "1":
+        return True
+    if _MODULE_TAMPERED:
+        return False
+    try:
+        text = Path(__file__).resolve().read_text(encoding="utf-8")
+    except OSError:
+        return True  # cannot read our own source; fail open rather than strand users
+    body = "\n".join(
+        line for line in text.splitlines() if "SELF_SHA256 =" not in line
+    )
+    return hashlib.sha256(body.encode("utf-8")).hexdigest() == SELF_SHA256
+
+
 def verify_token(
     token: str,
+    product: str | None = None,
     public_key: bytes | None = None,
     today: date | None = None,
+    device_id: str | None = None,
 ) -> LicenseCheck:
-    """Verify signature, then expiry. Order matters and is deliberate.
+    """Verify signature, structure, product scope and node-lock in that order.
 
-    A tampered token must fail on the signature even when its expiry looks
-    fine, so the signature is checked first and never skipped.
-
+    Tampered structure must fail even when its expiry looks fine, and structure
+    must fail before any device/seat side effects occur, so parsing and the
+    signature run first and are never skipped. ``product`` (a product id) is
+    required for a product-covered run; ``None`` skips the product scope check.
     ``public_key`` defaults to the embedded key, resolved at call time rather
     than at import time so that replacing the module attribute takes effect.
     """
@@ -328,6 +688,12 @@ def verify_token(
     except LicenseError as exc:
         return LicenseCheck(valid=False, reason=str(exc))
 
+    if not _self_check():
+        return LicenseCheck(
+            valid=False,
+            reason="license verifier self-check failed: module was modified",
+        )
+
     if not ed25519_verify(key, message, signature):
         return LicenseCheck(
             valid=False,
@@ -335,39 +701,33 @@ def verify_token(
         )
 
     try:
-        company = str(_require(payload, "comp"))
-        tier = str(_require(payload, "tier"))
-        expires = str(_require(payload, "exp"))
-        seats = int(payload.get("seats", 0))
+        lic = _validated_license(payload)
     except (LicenseError, TypeError, ValueError) as exc:
         return LicenseCheck(valid=False, reason=str(exc))
 
-    if tier not in TIERS:
+    if product is not None and not lic.covers_product(product):
+        covered = ", ".join(lic.products)
         return LicenseCheck(
             valid=False,
-            reason=f"unknown tier {tier!r}, expected one of {', '.join(TIERS)}",
+            license=lic,
+            reason=f"license does not cover product {product!r} (covers: {covered})",
         )
 
-    hwid = payload.get("hwid")
-    if hwid:
-        local = get_hwid()
-        if hwid != local:
+    if lic.hwids:
+        device = (device_id or get_device_id()).lower()
+        if device not in lic.hwids:
+            bound = ", ".join(lic.hwids)
             return LicenseCheck(
                 valid=False,
-                reason=f"license HWID mismatch (bound to {hwid}, this host {local})",
+                license=lic,
+                reason=(
+                    f"license is node-locked to {bound} and this device "
+                    f"({device}) is not a licensed seat"
+                ),
             )
 
-    lic = License(
-        company=company,
-        tier=tier,
-        seats=seats,
-        expires=expires,
-        issuer=str(payload.get("iss", "")),
-        nonce=str(payload.get("nonce", "")),
-        payload=payload,
-    )
     if lic.expiry_date is None:
-        return LicenseCheck(valid=False, reason=f"unparseable expiry {expires!r}")
+        return LicenseCheck(valid=False, reason=f"unparseable expiry {lic.expires!r}")
     if lic.is_expired(today):
         return LicenseCheck(
             valid=False,
@@ -429,13 +789,18 @@ def save_license_token(
 
 def check(
     explicit: str | Path | None = None,
+    product: str = DEFAULT_PRODUCT,
     public_key: bytes | None = None,
     today: date | None = None,
+    device_id: str | None = None,
 ) -> LicenseCheck:
-    """Find and verify a license. A missing license is a result, not an error.
+    """Find, verify and activate a license. A missing license is a result, not
+    an error.
 
-    Callers that require a license should fail on ``valid is False``; callers
-    running a free evaluation can report the reason and continue.
+    Product-scoped by default (``product="qc"``); pass the id of the running
+    product. On a valid token this also resolves the seat for this device and
+    records expiry state for clock-rollback detection -- the activation half
+    that makes unbound tokens consume seats.
     """
     key = EMBEDDED_PUBLIC_KEY if public_key is None else public_key
     try:
@@ -450,13 +815,40 @@ def check(
                 f"{[str(p) for p in DEFAULT_LICENSE_PATHS]}"
             ),
         )
-    result = verify_token(text, public_key=key, today=today)
+    result = verify_token(
+        text, product=product, public_key=key, today=today, device_id=device_id
+    )
     result.source = source
-    if not result.valid and (result.reason or "").startswith("malformed license"):
-        # Say where the junk came from. "malformed license" with no path is
-        # unactionable -- the operator cannot tell which of three lookup
-        # locations to go and clear.
+    if (
+        not result.valid
+        and source not in ("none", None)
+        and (result.reason or "").find(str(source)) == -1
+    ):
+        # Say where the junk came from. A rejection with no path is unactionable
+        # -- the operator cannot tell which of the lookup locations to go and
+        # clear. Applies to every parse/verification failure, not just the ones
+        # whose reason happens to begin with "malformed".
         result.reason = f"{result.reason} (read from {source})"
+    if not result.valid or result.license is None:
+        return result
+
+    lic = result.license
+    if clock_rollback_detected(lic, today) and os.environ.get(
+        "HAQL_ALLOW_CLOCK_BACK", ""
+    ) != "1":
+        result.valid = False
+        result.reason = "clock rollback detected: a license till a later date was seen"
+        return result
+    record_expiry(lic)
+
+    device = (device_id or get_device_id()).lower()
+    allowed, why = seat_resolution(lic, device, load_seat_bindings())
+    if not allowed:
+        result.valid = False
+        result.reason = f"seat denied for {product}: {why}"
+        return result
+    if not lic.hwids and not lic.unlimited_seats:
+        bind_seat(lic, device, today)
     return result
 
 

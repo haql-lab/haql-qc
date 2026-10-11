@@ -1,36 +1,23 @@
 #!/usr/bin/env python3
-"""Issue haql-qc license tokens.
+"""Issue HAQL2 license tokens for the haql product line.
 
-This is the issuer side. It holds the private key and therefore never ships
-inside the package -- it lives in this repository, and the wheel contains only
-the verifier. Keep it that way.
+A HAQL2 token is three base64url segments::
 
-The private key is read from ~/.haql-license/private.key (the single canonical
-issuer keypair shared by all haql products; the C++ gate also defaults to this
-directory) and must never be committed, copied into the repo, or pasted into a
-chat. If it leaks, rotate the keypair: the public half is compiled into every
-published verifier, so rotating means every license you ever issued stops
-verifying.
+    HAQL2.<payload>.<signature>
 
-Usage
------
-    # print a token to stdout
-    tools/haql_license.py --company "North Sea Data" --tier team \
-        --seats 10 --expires 2027-01-01
+The payload names the products it covers (``prods``), the customer, tier, seat
+count, expiry, a nonce, and a stable license id. Desktop licenses one seat,
+team licenses two to ten, enterprise is unlimited (seats 0) or a licensed
+count. ``--hwid`` pre-binds seats to specific devices (node-lock); without it
+the first devices to activate consume seats locally.
 
-    # write it to the customer's file as well
-    tools/haql_license.py --company "North Sea Data" --tier team \
-        --seats 10 --expires 2027-01-01 --out ~/haql.key
+Seat management is reissue-based: issue the team token, then when a new device
+needs a seat, reissue with the same ``--lic-id`` and an extra ``--hwid`` and
+revoke the previous token (``--revoke``). The registry records every token it
+has seen, keyed by license id and nonce.
 
-    # append to your revocation registry, then hand the token over
-    tools/haql_license.py --company "North Sea Data" ... --registry
-
-    # check one before sending it
-    tools/haql_license.py --verify HAQL1.xxx.yyy
-
-Every token gets a random nonce so that two customers on identical terms
-receive distinguishable tokens. The nonce is what a revocation registry keys
-on, so do not reuse one.
+The private key is a raw 32-byte ed25519 seed. Never ship this tool in a
+product; it is seller-side only.
 """
 
 from __future__ import annotations
@@ -45,33 +32,44 @@ import tempfile
 from datetime import date, timedelta
 from pathlib import Path
 
-ISSUER = "haql"
-TIERS = ("desktop", "team", "enterprise")
-
-BUCKETS = {
-    "issued": "issued",
-    "revoke": "revoked",
-    "reinstate": "reinstated",
+PRODUCTS = {
+    "qc": "haql-qc",
+    "closeout": "haql-closeout",
+    "45q": "haql-45q",
+    "rs": "haql-rs",
+    "c": "haql-c",
 }
+PRODUCT_IDS = tuple(PRODUCTS)
+TIERS = ("desktop", "team", "enterprise")
+MAX_SEATS = {"desktop": 1, "team": 10}
+ISSUER = "haql"
+VERSION = 2
+PREFIX = "HAQL2"
 
 KEY_DIR = Path(os.environ.get("HAQL_ISSUER_KEY_DIR", Path.home() / ".haql-license"))
 PRIVATE_KEY = KEY_DIR / "private.key"
+BUCKETS = {"issued": "issued", "revoke": "revoked", "reinstate": "reinstated"}
+
+
+def _fail(msg: str) -> None:
+    sys.exit(f"haql-license: {msg}")
+
 
 def B64U(raw: bytes) -> str:
-    """base64url without padding, as the HAQL1 wire format requires."""
+    """base64url without padding, as the HAQL2 wire format requires."""
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def load_private_key():
+def load_private_key() -> bytes:
     """Read the raw 32-byte ed25519 seed from disk."""
     if not PRIVATE_KEY.exists():
-        sys.exit(
+        _fail(
             f"no issuer key at {PRIVATE_KEY}\n"
             "Generate one, or point HAQL_ISSUER_KEY_DIR at the machine that holds it."
         )
     raw = PRIVATE_KEY.read_bytes()
     if len(raw) != 32:
-        sys.exit(f"issuer key at {PRIVATE_KEY} is {len(raw)} bytes; expected 32")
+        _fail(f"issuer key at {PRIVATE_KEY} is {len(raw)} bytes; expected 32")
     return raw
 
 
@@ -155,32 +153,106 @@ def sign(seed: bytes, message: bytes) -> bytes:
     return R + encodeint((r + k * a) % ell)
 
 
-def build_payload(company: str, tier: str, seats: int, expires: date) -> bytes:
-    """Serialise the signed payload.
+def _validated_products(products) -> list[str]:
+    if not products:
+        _fail("at least one --product is required (-h for the list)")
+    out: list[str] = []
+    for prod in products:
+        if prod not in PRODUCT_IDS:
+            _fail(f"unknown product {prod!r}; known: {', '.join(PRODUCT_IDS)}")
+        if prod not in out:
+            out.append(prod)
+    if not out:
+        _fail("at least one --product is required")
+    return sorted(out)
+
+
+def _validated_seats(tier: str, seats: int | None) -> int:
+    if seats is None:
+        if tier == "enterprise":
+            seats = 0
+        else:
+            seats = int(MAX_SEATS[tier])
+    if tier == "desktop" and seats != 1:
+        _fail("tier 'desktop' licenses exactly one seat (--seats is fixed)")
+    if tier == "team" and not (2 <= seats <= int(MAX_SEATS["team"])):
+        _fail(f"tier 'team' licenses 2..{MAX_SEATS['team']} seats, got {seats}")
+    if tier == "enterprise" and seats < 0:
+        _fail("tier 'enterprise' seats must be 0 (unlimited) or positive")
+    return seats
+
+
+def _validated_hwids(tier: str, seats: int, hwids) -> list[str]:
+    out: list[str] = []
+    for hwid in hwids or ():
+        hwid = (hwid or "").strip().lower()
+        if len(hwid) != 16 or any(c not in "0123456789abcdef" for c in hwid):
+            _fail(f"--hwid must be a 16-char hex device id, got {hwid!r}")
+        if hwid not in out:
+            out.append(hwid)
+    limit = MAX_SEATS.get(tier)
+    if limit is not None and out and len(out) > int(limit):
+        _fail(f"tier {tier!r} allows at most {limit} bound device(s)")
+    if tier == "team" and out and len(out) > seats:
+        _fail(f"cannot bind {len(out)} device(s) to {seats} seat(s)")
+    return out
+
+
+def build_payload(
+    company: str,
+    tier: str,
+    seats: int | None,
+    expires: date,
+    products,
+    *,
+    lic_id: str | None = None,
+    hwids=(),
+) -> bytes:
+    """Serialise the signed HAQL2 payload.
 
     Field names are short because the whole thing ends up in a token the
     customer pastes into an environment variable. The verifier requires
-    ``comp``, ``tier``, ``exp`` and reads ``seats``, ``iss`` and ``nonce``.
+    ``v``, ``prods``, ``comp``, ``tier``, ``seats``, ``exp``, ``iss``,
+    ``nonce`` and ``lic_id`` and reads ``hwids`` for node-lock.
     """
+    if tier not in TIERS:
+        _fail(f"unknown tier {tier!r}; expected one of {', '.join(TIERS)}")
+    prods = _validated_products(products)
+    seats = _validated_seats(tier, seats)
+    hwids = _validated_hwids(tier, seats, hwids)
     payload = {
+        "v": VERSION,
+        "prods": prods,
         "comp": company,
         "tier": tier,
-        "exp": expires.isoformat(),
         "seats": seats,
+        "exp": expires.isoformat(),
         "iss": ISSUER,
         "nonce": secrets.token_hex(16),
+        "lic_id": (lic_id or secrets.token_hex(16)).lower(),
     }
+    if hwids:
+        payload["hwids"] = hwids
     # compact separators: the signature covers these exact bytes
     return json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
 
-def issue(company: str, tier: str, seats: int, expires: date) -> str:
+def issue(
+    company: str,
+    tier: str,
+    seats: int | None,
+    expires: date,
+    products,
+    *,
+    lic_id: str | None = None,
+    hwids=(),
+) -> str:
     seed = load_private_key()
-    if tier not in TIERS:
-        sys.exit(f"unknown tier {tier!r}; expected one of {', '.join(TIERS)}")
-    message = build_payload(company, tier, seats, expires)
+    message = build_payload(
+        company, tier, seats, expires, products, lic_id=lic_id, hwids=hwids
+    )
     signature = sign(seed, message)
-    return f"HAQL1.{B64U(message)}.{B64U(signature)}"
+    return f"{PREFIX}.{B64U(message)}.{B64U(signature)}"
 
 
 def decode_payload_bytes(raw: bytes) -> dict:
@@ -215,12 +287,13 @@ def record_event(token: str, path: Path, action: str) -> None:
 
     Keeping ``issued`` is what makes the registry useful as a customer record
     rather than only a blacklist. A customer who asks for their key reissued
-    can be found by nonce instead of by guesswork.
+    can be found by license id instead of by guesswork.
     """
-    payload = decode_payload(token)
+    payload: dict = decode_payload(token)
     nonce = payload.get("nonce")
+    lic_id = payload.get("lic_id") or nonce
     if not nonce:
-        sys.exit("token has no nonce; cannot register it")
+        _fail("token has no nonce; cannot register it")
 
     path.parent.mkdir(parents=True, exist_ok=True)
     registry: dict = {}
@@ -228,13 +301,17 @@ def record_event(token: str, path: Path, action: str) -> None:
         try:
             registry = json.loads(path.read_text())
         except json.JSONDecodeError:
-            sys.exit(f"registry at {path} is not valid JSON; refusing to overwrite")
+            _fail(f"registry at {path} is not valid JSON; refusing to overwrite")
 
     entry = {
+        "version": payload.get("v", VERSION),
+        "products": payload.get("prods", []),
+        "lic_id": lic_id,
         "nonce": nonce,
         "company": payload.get("comp", ""),
         "tier": payload.get("tier", ""),
         "seats": payload.get("seats", 0),
+        "hwids": payload.get("hwids", []),
         "expires": payload.get("exp", ""),
         "date": date.today().isoformat(),
     }
@@ -264,23 +341,48 @@ def _atomic_write(path: Path, text: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
-        description="Issue haql-qc license tokens.",
+        description="Issue HAQL2 license tokens for haql products.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
     p.add_argument("--company", help="legal name of the licensed company")
+    p.add_argument(
+        "--product",
+        action="append",
+        choices=PRODUCT_IDS,
+        metavar="ID",
+        help=f"product(s) this token covers, repeatable ({', '.join(PRODUCT_IDS)})",
+    )
+    p.add_argument("--all", action="store_true", help="cover every product")
     p.add_argument("--tier", choices=TIERS, help="desktop, team, or enterprise")
-    p.add_argument("--seats", type=int, help="licensed seats; 0 means unlimited")
+    p.add_argument(
+        "--seats",
+        type=int,
+        help="seats: desktop fixed 1, team 2-10, enterprise 0=unlimited",
+    )
     p.add_argument(
         "--expires",
         help="expiry date YYYY-MM-DD, or +N for N days from today",
+    )
+    p.add_argument(
+        "--lic-id",
+        help="stable license id (hex); a random one is minted when omitted",
+    )
+    p.add_argument(
+        "--hwid",
+        action="append",
+        metavar="HEX16",
+        help="pre-bind a seat to a device id, repeatable (node-lock)",
     )
     p.add_argument("--out", type=Path, help="also write the token to this file")
     p.add_argument(
         "--registry",
         type=Path,
-        default=Path.home() / ".haql-license" / "revocations.json",
-        help="revocation registry to append the nonce to (default: %(default)s)",
+        default=KEY_DIR / "revocations.json",
+        help=(
+            "registry to record the nonce in "
+            f"(default: {KEY_DIR / 'revocations.json'})"
+        ),
     )
     p.add_argument(
         "--revoke",
@@ -295,7 +397,10 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="print the registry: who holds a live license and who does not",
     )
-    p.add_argument("--verify", help="verify a token and print its payload as JSON")
+    p.add_argument(
+        "--verify",
+        help="verify a HAQL2 token and print its payload as JSON",
+    )
     args = p.parse_args(argv)
 
     if args.list:
@@ -308,9 +413,15 @@ def main(argv: list[str] | None = None) -> int:
             state = "REVOKED" if any(
                 r.get("nonce") == e["nonce"] for r in reg.get("revoked", [])
             ) else "live"
-            print(f"  [{state:>7}] {e.get('company','')} | {e.get('tier','')} "
-                  f"| {e.get('seats','?')} seats | exp {e.get('expires','')} "
-                  f"| nonce {e.get('nonce','')[:12]}")
+            prods = ",".join(e.get("products", []))
+            hwids = ",".join(e.get("hwids", []))
+            print(
+                f"  [{state:>7}] {e.get('company','')} | {e.get('tier','')} "
+                f"| {e.get('seats','?')} seat(s) | {prods}"
+                + (f" | hwids {hwids}" if hwids else "")
+                + f" | exp {e.get('expires','')}"
+                + f" | lic_id {str(e.get('lic_id',''))[:12]}"
+            )
         for e in reg.get("reinstated", []):
             print(f"  [RESTORE] {e.get('company','')} | {e.get('date','')}")
         return 0
@@ -336,8 +447,17 @@ def main(argv: list[str] | None = None) -> int:
     if not args.company or not args.tier or args.expires is None:
         p.error("--company, --tier and --expires are required to issue a token")
 
+    products = PRODUCT_IDS if args.all else args.product
     expires = _parse_expiry(args.expires)
-    token = issue(args.company, args.tier, args.seats, expires)
+    token = issue(
+        args.company,
+        args.tier,
+        args.seats,
+        expires,
+        products,
+        lic_id=args.lic_id,
+        hwids=args.hwid or (),
+    )
 
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -356,12 +476,12 @@ def _parse_expiry(text: str) -> date:
         try:
             days = int(text[1:])
         except ValueError:
-            sys.exit(f"malformed expiry {text!r}; expected +N or YYYY-MM-DD")
+            _fail(f"malformed expiry {text!r}; expected +N or YYYY-MM-DD")
         return date.today() + timedelta(days=days)
     try:
         return date.fromisoformat(text)
     except ValueError:
-        sys.exit(f"malformed expiry {text!r}; expected YYYY-MM-DD or +N")
+        _fail(f"malformed expiry {text!r}; expected YYYY-MM-DD or +N")
 
 
 if __name__ == "__main__":

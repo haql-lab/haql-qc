@@ -84,7 +84,12 @@ def _sign_and_write(report_path: Path, sign_key: str | None) -> int:
 
 
 def _check_license(
-    licensing, explicit=None, *, who: str = "haql-qc"
+    licensing,
+    explicit=None,
+    *,
+    who: str = "haql-qc",
+    product: str = "qc",
+    device_id: str | None = None,
 ) -> tuple[bool, str]:
     """Run the license check, prompting for first-time activation when the
     caller is on a real terminal and no valid license is found anywhere.
@@ -101,13 +106,13 @@ def _check_license(
     prompt: ``input()`` would hang on a closed stdin, and scripting a paid
     tool is expected to pass ``--license-file`` or ``$HAQL_LICENSE``.
     """
-    result = licensing.check(explicit)
+    result = licensing.check(explicit, product=product, device_id=device_id)
     if result.valid or not sys.stdin.isatty():
         return result.valid, result.reason
 
     print(
         f"haql-qc: no valid license found ({result.reason}).\n"
-        "Paste your license key (HAQL1.<payload>.<signature>), or press "
+        "Paste your license key (HAQL2.<payload>.<signature>), or press "
         "Enter to continue in free evaluation mode: ",
         end="",
         flush=True,
@@ -121,7 +126,9 @@ def _check_license(
         print("(free evaluation mode)", flush=True)
         return False, "no license entered; continuing in evaluation mode"
 
-    verified = licensing.verify_token(token)
+    verified = licensing.verify_token(
+        token, product=product, device_id=device_id
+    )
     if not verified.valid:
         print(f"haql-qc: entered license rejected: {verified.reason}", flush=True)
         return False, f"entered license rejected: {verified.reason}"
@@ -244,8 +251,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--license-file",
         help=(
-            "path to a signed HAQL1 license. Defaults to $HAQL_LICENSE_FILE, "
+            "path to a signed HAQL2 license. Defaults to $HAQL_LICENSE_FILE, "
             "then $HAQL_LICENSE, then ~/.config/haql/license.key."
+        ),
+    )
+    p.add_argument(
+        "--license-device-id",
+        help=(
+            "32-hex device id to present when this license is node-locked or "
+            "seat-bound (defaults to the machine id)."
         ),
     )
     p.add_argument(
@@ -356,7 +370,9 @@ def main(argv: list[str] | None = None) -> int:
 
         from . import licensing
 
-        result = licensing.check(args.license_file)
+        result = licensing.check(
+            args.license_file, product="qc", device_id=args.license_device_id
+        )
         print(_json.dumps(result.summary(), indent=2, sort_keys=True))
         return 0 if result.valid else 3
 
@@ -366,11 +382,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.require_license:
         from . import licensing
 
-        valid, _reason = _check_license(licensing, args.license_file)
+        valid, _reason = _check_license(
+            licensing,
+            args.license_file,
+            product="qc",
+            device_id=args.license_device_id,
+        )
         if not valid:
             # result.reason already names the source when a token was found and
             # rejected. Appending "looked at" again just repeats it.
-            r = licensing.check(args.license_file)
+            r = licensing.check(
+                args.license_file,
+                product="qc",
+                device_id=args.license_device_id,
+            )
             return _fail(
                 f"license required and not satisfied: {r.reason}. "
                 f"Set $HAQL_LICENSE, or pass --license-file. "
@@ -385,7 +410,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.input and not (args.explain or args.convert):
         from . import licensing as _activation
 
-        _valid, _reason = _check_license(_activation, args.license_file)
+        _valid, _reason = _check_license(
+            _activation,
+            args.license_file,
+            product="qc",
+            device_id=args.license_device_id,
+        )
         del _reason
 
     if args.list_rules:
@@ -519,7 +549,9 @@ def main(argv: list[str] | None = None) -> int:
     # it. Only the non-sensitive fields go in; the token itself stays out.
     from . import licensing as _licensing
 
-    _lic = _licensing.check(args.license_file)
+    _lic = _licensing.check(
+        args.license_file, product="qc", device_id=args.license_device_id
+    )
     if _lic.license is not None:
         report.config["license"] = {
             "company": _lic.license.company,

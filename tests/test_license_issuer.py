@@ -1,4 +1,4 @@
-"""Tests for the issuer-side license tool.
+"""Tests for the issuer-side license tool (HAQL2).
 
 These live outside the package on purpose. ``tools/haql_license.py`` holds the
 signing side and must never ship in the wheel, so the test has to reach it by
@@ -42,13 +42,7 @@ class TestSigner(unittest.TestCase):
     """The signer must be indistinguishable from a reference ed25519."""
 
     def test_matches_a_reference_implementation(self):
-        """Differential test against ``cryptography``, when it is available.
-
-        Fixed seeds and fixed messages, chosen to cover the awkward cases: the
-        empty message, single bytes, a two-byte message, and a realistic JSON
-        payload. Random seeds would also work but a failure would not be
-        reproducible from the test output alone.
-        """
+        """Differential test against ``cryptography``, when it is available."""
         try:
             from cryptography.hazmat.primitives.asymmetric.ed25519 import (
                 Ed25519PrivateKey,
@@ -100,35 +94,125 @@ class TestSigner(unittest.TestCase):
 class TestPayload(unittest.TestCase):
     def test_payload_carries_every_field_the_verifier_requires(self):
         payload = issuer.decode_payload_bytes(
-            issuer.build_payload("Acme Oil", "team", 7, date(2030, 1, 1))
+            issuer.build_payload("Acme Oil", "team", 7, date(2030, 1, 1), ["qc", "45q"])
         )
+        self.assertEqual(payload["v"], issuer.VERSION)
+        self.assertEqual(payload["prods"], ["45q", "qc"])
         self.assertEqual(payload["comp"], "Acme Oil")
         self.assertEqual(payload["tier"], "team")
         self.assertEqual(payload["seats"], 7)
         self.assertEqual(payload["exp"], "2030-01-01")
         self.assertEqual(payload["iss"], issuer.ISSUER)
         self.assertEqual(len(payload["nonce"]), 32)
+        self.assertEqual(len(payload["lic_id"]), 32)
 
-    def test_every_token_gets_a_distinct_nonce(self):
+    def test_requested_product_ids_are_deduplicated_and_sorted(self):
+        payload = issuer.decode_payload_bytes(
+            issuer.build_payload("X", "team", 2, date(2030, 1, 1), ["qc", "qc", "c"])
+        )
+        self.assertEqual(payload["prods"], ["c", "qc"])
+
+    def test_products_are_required(self):
+        with self.assertRaises(SystemExit):
+            issuer.build_payload("X", "team", 2, date(2030, 1, 1), [])
+
+    def test_unknown_product_is_refused(self):
+        with self.assertRaises(SystemExit):
+            issuer.build_payload("X", "team", 2, date(2030, 1, 1), ["nope"])
+
+    def test_every_token_gets_a_distinct_nonce_and_lic_id(self):
         """Two customers on identical terms must not receive the same token."""
-        exp = date(2030, 1, 1)
-        nonces = {
-            issuer.decode_payload_bytes(
-                issuer.build_payload("Acme Oil", "team", 7, exp)
-            )["nonce"]
-            for _ in range(25)
-        }
+        nonces, lic_ids = set(), set()
+        for _ in range(25):
+            payload = issuer.decode_payload_bytes(
+                issuer.build_payload("Acme Oil", "team", 7, date(2030, 1, 1), ["qc"])
+            )
+            nonces.add(payload["nonce"])
+            lic_ids.add(payload["lic_id"])
         self.assertEqual(len(nonces), 25)
+        self.assertEqual(len(lic_ids), 25)
+
+    def test_a_supplied_lic_id_is_kept(self):
+        payload = issuer.decode_payload_bytes(
+            issuer.build_payload(
+                "Acme Oil", "team", 7, date(2030, 1, 1), ["qc"], lic_id="a" * 32
+            )
+        )
+        self.assertEqual(payload["lic_id"], "a" * 32)
+
+    def test_desktop_seat_is_fixed_at_one(self):
+        for seats in (None, 1):
+            payload = issuer.decode_payload_bytes(
+                issuer.build_payload("Acme", "desktop", seats, date(2030, 1, 1), ["qc"])
+            )
+            self.assertEqual(payload["seats"], 1)
+        with self.assertRaises(SystemExit):
+            issuer.build_payload("Acme", "desktop", 2, date(2030, 1, 1), ["qc"])
+
+    def test_team_seats_are_between_two_and_ten(self):
+        self.assertEqual(
+            issuer.decode_payload_bytes(
+                issuer.build_payload("Acme", "team", None, date(2030, 1, 1), ["qc"])
+            )["seats"],
+            10,
+            "team default is the maximum, so the sale and the token cannot drift",
+        )
+        for bad in (1, 11):
+            with self.subTest(seats=bad), self.assertRaises(SystemExit):
+                issuer.build_payload("Acme", "team", bad, date(2030, 1, 1), ["qc"])
+
+    def test_node_lock_binding(self):
+        payload = issuer.decode_payload_bytes(
+            issuer.build_payload(
+                "Acme", "team", 3, date(2030, 1, 1), ["qc"],
+                hwids=("a" * 16, "b" * 16, "c" * 16),
+            )
+        )
+        self.assertEqual(payload["hwids"], ["a" * 16, "b" * 16, "c" * 16])
+
+    def test_node_lock_cannot_exceed_seats(self):
+        with self.assertRaises(SystemExit):
+            issuer.build_payload(
+                "Acme", "team", 2, date(2030, 1, 1), ["qc"],
+                hwids=("a" * 16, "b" * 16, "c" * 16),
+            )
+
+    def test_unknown_tier_is_refused(self):
+        with self.assertRaises(SystemExit):
+            issuer.build_payload("Acme", "platinum", 1, date(2030, 1, 1), ["qc"])
 
     def test_field_names_are_short_and_stable(self):
         """The verifier reads these exact keys, so they are a wire format."""
         payload = issuer.decode_payload_bytes(
-            issuer.build_payload("Acme", "desktop", 1, date(2030, 1, 1))
+            issuer.build_payload("Acme", "desktop", 1, date(2030, 1, 1), ["qc"])
         )
         self.assertEqual(
             set(payload),
-            {"comp", "tier", "exp", "seats", "iss", "nonce"},
+            {"v", "prods", "comp", "tier", "seats", "exp", "iss", "nonce", "lic_id"},
         )
+
+    def test_issued_token_carries_the_haql2_prefix(self):
+        seed = bytes(range(32))
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "private.key").write_bytes(seed)
+            import os
+
+            old = os.environ.get("HAQL_ISSUER_KEY_DIR")
+            os.environ["HAQL_ISSUER_KEY_DIR"] = td
+            try:
+                from datetime import date as _d
+
+                token = issuer.issue(
+                    "Acme", "team", 3, _d(2030, 1, 1), ["qc"], hwids=("a" * 16,)
+                )
+            finally:
+                if old is None:
+                    os.environ.pop("HAQL_ISSUER_KEY_DIR", None)
+                else:
+                    os.environ["HAQL_ISSUER_KEY_DIR"] = old
+        self.assertTrue(token.startswith("HAQL2."), token[:16])
 
 
 class TestRegistry(unittest.TestCase):
@@ -143,32 +227,45 @@ class TestRegistry(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _token(self, company="Acme Oil", nonce=None):
+    def _token(self, company="Acme Oil", nonce=None, lic_id=None):
         payload = json.dumps(
             {
+                "v": 2,
+                "prods": ["qc"],
                 "comp": company,
                 "tier": "team",
-                "exp": "2030-01-01",
                 "seats": 3,
+                "exp": "2030-01-01",
                 "iss": "haql",
                 "nonce": nonce or "a" * 32,
+                "lic_id": lic_id or "b" * 32,
             },
             separators=(",", ":"),
             sort_keys=True,
         ).encode()
-        return f"HAQL1.{_b64(payload)}.{_b64(b'0' * 64)}"
+        return f"HAQL2.{_b64(payload)}.{_b64(b'0' * 64)}"
 
     def test_issuing_records_under_issued_not_reinstated(self):
-        """Regression: issuance used to land in the `reinstated` list.
-
-        That made the registry unable to answer the only question it is really
-        asked -- who currently holds a license.
-        """
+        """Regression: issuance used to land in the `reinstated` list."""
         issuer.record_event(self._token(), self.path, "issued")
         reg = json.loads(self.path.read_text())
         self.assertEqual(len(reg.get("issued", [])), 1)
         self.assertEqual(reg.get("revoked", []), [])
         self.assertEqual(reg.get("reinstated", []), [])
+
+    def test_issued_entries_carry_the_full_customer_record(self):
+        issuer.record_event(
+            self._token(company="Acme Oil", nonce="a" * 32, lic_id="b" * 32),
+            self.path,
+            "issued",
+        )
+        reg = json.loads(self.path.read_text())
+        entry = reg["issued"][0]
+        self.assertEqual(entry["company"], "Acme Oil")
+        self.assertEqual(entry["products"], ["qc"])
+        self.assertEqual(entry["lic_id"], "b" * 32)
+        self.assertEqual(entry["nonce"], "a" * 32)
+        self.assertEqual(entry["version"], 2)
 
     def test_the_three_states_stay_separate(self):
         for action, bucket in (
@@ -199,12 +296,10 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(self.path.read_text(), "{ this is not json")
 
     def test_a_token_with_no_nonce_is_refused(self):
-        import base64
-
         payload = json.dumps({"comp": "X", "tier": "team"}).encode()
         b64 = base64.urlsafe_b64encode(payload).decode().rstrip("=")
         with self.assertRaises(SystemExit):
-            issuer.record_event(f"HAQL1.{b64}.x", self.path, "issued")
+            issuer.record_event(f"HAQL2.{b64}.x", self.path, "issued")
 
 
 class TestExpiryParsing(unittest.TestCase):
@@ -237,6 +332,19 @@ class TestTheIssuerDoesNotShip(unittest.TestCase):
         ]
         self.assertEqual(offenders, [], f"signing code inside the package: {offenders}")
 
+    def test_the_package_never_dereferences_a_private_key(self):
+        """The wheel must not read a private key or reach the seller key dir.
+
+        Mentions of the key path in the module docstring are documentation and
+        harmless; what matters is that no executable identifier touches the
+        private half.
+        """
+        from haql_qc import licensing
+
+        src = Path(licensing.__file__).with_suffix(".py").read_text(encoding="utf-8")
+        self.assertNotIn("PRIVATE_KEY", src)
+        self.assertNotIn("load_private_key", src)
+
     def test_the_issuer_is_outside_the_package_directory(self):
         from haql_qc import licensing
 
@@ -258,7 +366,7 @@ class TestTheIssuerDoesNotShip(unittest.TestCase):
 class TestIssuerCli(unittest.TestCase):
     def test_verify_reports_a_forged_token_as_invalid(self):
         """End to end through the process, not just the imported functions."""
-        tampered = "HAQL1." + "eyJjb21wIjoiQSJ9" + ".AAAA"
+        tampered = "HAQL2." + "eyJjb21wIjoiQSJ9" + ".AAAA"
         proc = subprocess.run(
             [sys.executable, str(ISSUER), "--verify", tampered],
             capture_output=True,
@@ -268,6 +376,40 @@ class TestIssuerCli(unittest.TestCase):
         out = json.loads(proc.stdout)
         self.assertFalse(out["valid"])
         self.assertIsNotNone(out["reason"])
+
+    def test_issuing_requires_a_registry_and_records_to_it(self):
+        """A minted token must appear in the issued list of the registry."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            key_dir = Path(td)
+            (key_dir / "private.key").write_bytes(bytes(range(32)))
+            registry = key_dir / "reg.json"
+            env = {
+                "PYTHONPATH": str(REPO),
+                "PATH": "/usr/bin:/bin",
+                "HAQL_ISSUER_KEY_DIR": td,
+            }
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ISSUER),
+                    "--company", "CLI Co",
+                    "--product", "45q",
+                    "--tier", "team",
+                    "--seats", "3",
+                    "--expires", "+30",
+                    "--registry", str(registry),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(proc.stdout.strip().startswith("HAQL2."))
+            reg = json.loads(registry.read_text())
+            self.assertEqual(reg["issued"][0]["company"], "CLI Co")
+            self.assertEqual(reg["issued"][0]["products"], ["45q"])
 
 
 if __name__ == "__main__":

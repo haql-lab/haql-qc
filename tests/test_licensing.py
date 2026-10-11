@@ -1,4 +1,4 @@
-"""License parsing, signature verification, and enforcement.
+"""License parsing, signature verification, and enforcement (HAQL2).
 
 The point of these tests is that a tampered license must fail. Everything else
 is in service of that: an expiry in the past, an unknown tier, a truncated
@@ -8,11 +8,17 @@ input is worthless, so each rejection path is pinned here.
 Signatures are produced with the same RFC 8032 arithmetic the module verifies
 with. That is deliberate self-consistency, not a proof of interoperability --
 the RFC 8032 test vectors below are the external check.
+
+HAQL2 adds the two things HAQL1 lacked: product scope (``prods``) and
+per-device seat accounting (``hwids``/self-bind). Both are pinned here too,
+because a token that verifies but opens the wrong product, or grants unlimited
+seats, is exactly as broken as one with a forged expiry.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import tempfile
@@ -20,28 +26,28 @@ import unittest
 from datetime import date
 from pathlib import Path
 
-from haql_qc.licensing import (
-    DEFAULT_LICENSE_PATHS,
-    EMBEDDED_PUBLIC_KEY,
-    TIERS,
-    License,
-    LicenseError,
-    check,
-    check_revocations,
-    ed25519_verify,
-    parse_token,
-    verify_token,
-)
-
-
 # --------------------------------------------------------------------------
 # A minimal signer, so tests can mint tokens without a private key dependency.
-# This mirrors haql-license-win.exe: HAQL1.<b64url(json)>.<b64url(sig)>
+# Mirrors tools/haql_license.py: HAQL2.<b64url(json)>.<b64url(sig)>
 # --------------------------------------------------------------------------
-
-import hashlib
-
 from haql_qc import licensing as _L
+from haql_qc.licensing import (
+    DEFAULT_LICENSE_PATHS,
+    DEFAULT_PRODUCT,
+    EMBEDDED_PUBLIC_KEY,
+    PRODUCT_IDS,
+    TIERS,
+    License,
+    _is_hex,
+    check,
+    check_revocations,
+    clock_rollback_detected,
+    ed25519_verify,
+    get_device_id,
+    parse_token,
+    seat_resolution,
+    verify_token,
+)
 
 
 def _b64url(raw: bytes) -> str:
@@ -82,21 +88,29 @@ def sign(seed: bytes, message: bytes) -> bytes:
 SEED = bytes(range(32))
 TEST_PUB = public_key(SEED)
 
+# Fixed ids so seat/clock state is stable across runs of the same test class.
+NONCE = "b" * 32
+LIC_ID = "c" * 32
+DEVICE = "d" * 16
+
 
 def mint(payload: dict, seed: bytes = SEED) -> str:
-    raw = json.dumps(payload, separators=(",", ":")).encode()
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
     sig = sign(seed, raw)
-    return f"HAQL1.{_b64url(raw)}.{_b64url(sig)}"
+    return f"HAQL2.{_b64url(raw)}.{_b64url(sig)}"
 
 
 def good_payload(**over) -> dict:
     p = {
+        "v": 2,
+        "prods": ["qc"],
         "comp": "Test Operator Ltd",
         "tier": "team",
         "seats": 5,
         "exp": "2099-12-31",
         "iss": "haql",
-        "nonce": "test-nonce-0001",
+        "nonce": NONCE,
+        "lic_id": LIC_ID,
     }
     p.update(over)
     return p
@@ -167,33 +181,35 @@ class TestValidLicense(unittest.TestCase):
         self.assertEqual(r.license.company, "Test Operator Ltd")
         self.assertEqual(r.license.tier, "team")
         self.assertEqual(r.license.seats, 5)
-        self.assertEqual(r.license.nonce, "test-nonce-0001")
+        self.assertEqual(r.license.nonce, NONCE)
+        self.assertEqual(r.license.lic_id, LIC_ID)
+        self.assertEqual(r.license.products, ("qc",))
+        self.assertEqual(r.license.version, 2)
+
+    def test_default_product_scope_is_checked(self):
+        r = verify_token(mint(good_payload()), public_key=TEST_PUB, product="qc")
+        self.assertTrue(r.valid, r.reason)
 
     def test_seats_of_zero_means_unlimited(self):
-        r = verify_token(mint(good_payload(seats=0)), public_key=TEST_PUB)
+        r = verify_token(
+            mint(good_payload(tier="enterprise", seats=0)), public_key=TEST_PUB
+        )
         self.assertTrue(r.valid, r.reason)
         self.assertTrue(r.license.unlimited_seats)
+        self.assertFalse(r.license.node_locked)
 
     def test_exact_bytes_are_signed_and_nul_padding_is_rejected(self):
-        """The signed message is the exact payload bytes; nothing is stripped.
-
-        Formerly the verifier truncated at the first NUL to tolerate a
-        fixed-size issuer buffer. Padding is now part of the signed message:
-        a token with trailing NULs is rejected even when its signature
-        covers the padded bytes (the payload no longer parses), and a
-        signature over the stripped JSON no longer makes a padded token pass.
-        """
-        payload = good_payload()
-        raw_json = json.dumps(payload, separators=(",", ":")).encode()
+        """The signed message is the exact payload bytes; nothing is stripped."""
+        raw_json = json.dumps(good_payload(), separators=(",", ":")).encode()
         raw_padded = raw_json + b"\x00" * (256 - len(raw_json))
 
         padded_token = (
-            f"HAQL1.{_b64url(raw_padded)}.{_b64url(sign(SEED, raw_padded))}"
+            f"HAQL2.{_b64url(raw_padded)}.{_b64url(sign(SEED, raw_padded))}"
         )
         r = verify_token(padded_token, public_key=TEST_PUB)
         self.assertFalse(r.valid, "NUL-padded payload must not parse as valid")
 
-        old_style = f"HAQL1.{_b64url(raw_padded)}.{_b64url(sign(SEED, raw_json))}"
+        old_style = f"HAQL2.{_b64url(raw_padded)}.{_b64url(sign(SEED, raw_json))}"
         r = verify_token(old_style, public_key=TEST_PUB)
         self.assertFalse(
             r.valid, "signature over stripped JSON must not accept padding"
@@ -221,7 +237,8 @@ class TestTampering(unittest.TestCase):
         token = mint(good_payload(exp="2027-06-30"))
         payload, _, sig = parse_token(token)
         payload["exp"] = "2099-12-31"
-        forged = f"HAQL1.{_b64url(json.dumps(payload, separators=(',', ':')).encode())}.{_b64url(sig)}"
+        raw = json.dumps(payload, sort_keys=True).encode()
+        forged = f"HAQL2.{_b64url(raw)}.{_b64url(sig)}"
         r = verify_token(forged, public_key=TEST_PUB)
         self.assertNotEqual(forged, token, "the forgery must actually differ")
         self.assertFalse(r.valid, "extending the expiry must invalidate the signature")
@@ -232,7 +249,8 @@ class TestTampering(unittest.TestCase):
         payload, _, sig = parse_token(token)
         payload["tier"] = "enterprise"
         payload["seats"] = 999
-        forged = f"HAQL1.{_b64url(json.dumps(payload, separators=(',', ':')).encode())}.{_b64url(sig)}"
+        raw = json.dumps(payload, sort_keys=True).encode()
+        forged = f"HAQL2.{_b64url(raw)}.{_b64url(sig)}"
         r = verify_token(forged, public_key=TEST_PUB)
         self.assertFalse(r.valid, "a customer must not be able to self-upgrade")
 
@@ -256,6 +274,285 @@ class TestTampering(unittest.TestCase):
         self.assertFalse(r.valid)
 
 
+class TestProductScope(unittest.TestCase):
+    """A HAQL2 token opens the products it names, and nothing else."""
+
+    def test_token_for_one_product_does_not_open_another(self):
+        token = mint(good_payload(prods=["qc"]))
+        self.assertTrue(verify_token(token, product="qc", public_key=TEST_PUB).valid)
+        for other in ("closeout", "45q", "rs", "c"):
+            with self.subTest(product=other):
+                r = verify_token(token, product=other, public_key=TEST_PUB)
+                self.assertFalse(r.valid)
+                self.assertIn("does not cover", r.reason)
+
+    def test_multi_product_token_opens_every_licensed_product(self):
+        token = mint(good_payload(prods=["qc", "c", "45q"]))
+        for prod in ("qc", "c", "45q"):
+            with self.subTest(product=prod):
+                r = verify_token(token, product=prod, public_key=TEST_PUB)
+                self.assertTrue(r.valid, r.reason)
+        self.assertFalse(
+            verify_token(token, product="rs", public_key=TEST_PUB).valid
+        )
+
+    def test_cli_default_product_is_a_known_id(self):
+        self.assertIn(DEFAULT_PRODUCT, PRODUCT_IDS)
+
+    def test_unknown_product_in_token_is_rejected_even_when_signed(self):
+        """A token naming a product this build does not know is refused.
+
+        Silently accepting it would mean a token opens something whose gate
+        nobody has shipped, a licence nobody could have paid for.
+        """
+        r = verify_token(
+            mint(good_payload(prods=["mystery"])), public_key=TEST_PUB
+        )
+        self.assertFalse(r.valid)
+        self.assertIn("unknown product", r.reason)
+
+    def test_empty_and_non_string_products_are_rejected(self):
+        for prods in ([], ["qc", 3], [""]):
+            with self.subTest(prods=prods):
+                r = verify_token(mint(good_payload(prods=prods)), public_key=TEST_PUB)
+                self.assertFalse(r.valid)
+
+
+class TestNodeLock(unittest.TestCase):
+    """hwids bind a token to specific devices, enforced anywhere."""
+
+    def test_locked_token_verifies_for_a_bound_device(self):
+        token = mint(good_payload(hwids=[DEVICE]))
+        r = verify_token(token, public_key=TEST_PUB, device_id=DEVICE)
+        self.assertTrue(r.valid, r.reason)
+        self.assertTrue(r.license.node_locked)
+
+    def test_locked_token_is_denied_to_an_unbound_device(self):
+        token = mint(good_payload(hwids=[DEVICE]))
+        other = "e" * 16
+        r = verify_token(token, public_key=TEST_PUB, device_id=other)
+        self.assertFalse(r.valid)
+        self.assertIn("node-locked", r.reason)
+
+    def test_locked_token_is_denied_when_no_device_is_supplied_at_all(self):
+        """No implicit pass: a device-less call must not unlock node-lock."""
+        r = verify_token(mint(good_payload(hwids=[DEVICE])), public_key=TEST_PUB)
+        self.assertFalse(r.valid)
+
+    def test_hwids_must_be_sixteen_hex_chars(self):
+        for bad in (["z" * 16], ["d" * 8], ["d" * 17]):
+            with self.subTest(bad=bad):
+                r = verify_token(mint(good_payload(hwids=bad)), public_key=TEST_PUB)
+                self.assertFalse(r.valid)
+                self.assertIn("hwids", r.reason.lower())
+
+    def test_uppercase_hwids_are_normalised_to_lowercase(self):
+        """Hex is case-insensitive, so an uppercase lock must bind a lowercase
+        device id and a lowercased token must still verify for that device."""
+        upper = "ABCDEF0123456789"
+        r = verify_token(
+            mint(good_payload(hwids=[upper])),
+            public_key=TEST_PUB,
+            device_id=upper.lower(),
+        )
+        self.assertTrue(r.valid, r.reason)
+        self.assertEqual(r.license.hwids, (upper.lower(),))
+
+    def test_hwids_count_cannot_exceed_licensed_seats(self):
+        seats = 2
+        r = verify_token(
+            mint(good_payload(seats=seats, hwids=["11" * 8, "22" * 8, "33" * 8])),
+            public_key=TEST_PUB,
+        )
+        self.assertFalse(r.valid)
+        self.assertIn("seat", r.reason.lower())
+
+    def test_desktop_license_takes_exactly_one_device(self):
+        r = verify_token(
+            mint(good_payload(tier="desktop", seats=1, hwids=["11" * 8, "22" * 8])),
+            public_key=TEST_PUB,
+        )
+        self.assertFalse(r.valid)
+
+
+class TestVersionAndPrefix(unittest.TestCase):
+    def test_v1_payload_is_refused_with_a_pointer_to_haql2(self):
+        payload = good_payload(v=1)
+        r = verify_token(mint(payload), public_key=TEST_PUB)
+        self.assertFalse(r.valid)
+        self.assertIn("unsupported license version", r.reason)
+        self.assertIn("2", r.reason)
+
+    def test_haql1_prefix_is_refused_at_parse_time(self):
+        r = verify_token("HAQL1.abc.def", public_key=TEST_PUB)
+        self.assertFalse(r.valid)
+        self.assertIn("HAQL1", r.reason)
+        self.assertIn("no longer accepted", r.reason)
+
+    def test_zone_valve_missing_new_required_fields(self):
+        """grows the required-field set; each omission must be caught."""
+        for drop in ("v", "prods", "lic_id"):
+            with self.subTest(field=drop):
+                payload = good_payload()
+                del payload[drop]
+                r = verify_token(mint(payload), public_key=TEST_PUB)
+                self.assertFalse(r.valid)
+                self.assertIn(drop, r.reason)
+
+    def test_nonce_and_lic_id_must_be_thirty_two_hex_chars(self):
+        for field in ("nonce", "lic_id"):
+            for bad in ("short", "z" * 32, "x" * 33):
+                with self.subTest(field=field, value=bad):
+                    r = verify_token(
+                        mint(good_payload(**{field: bad})), public_key=TEST_PUB
+                    )
+                    self.assertFalse(r.valid)
+
+
+class TestSeatRules(unittest.TestCase):
+    """Field-level seat validation, each signed but each invalid."""
+
+    def test_desktop_requires_exactly_one_seat(self):
+        for seats in (0, 2, 10):
+            with self.subTest(seats=seats):
+                r = verify_token(
+                    mint(good_payload(tier="desktop", seats=seats)),
+                    public_key=TEST_PUB,
+                )
+                self.assertFalse(r.valid)
+
+    def test_team_seats_are_between_two_and_ten(self):
+        for seats in (-1, 0, 1, 11, 99):
+            with self.subTest(seats=seats):
+                r = verify_token(
+                    mint(good_payload(tier="team", seats=seats)), public_key=TEST_PUB
+                )
+                self.assertFalse(r.valid)
+
+    def test_enterprise_allows_unlimited_and_positive(self):
+        for seats in (0, 5, 1000):
+            with self.subTest(seats=seats):
+                r = verify_token(
+                    mint(good_payload(tier="enterprise", seats=seats)),
+                    public_key=TEST_PUB,
+                )
+                self.assertTrue(r.valid, r.reason)
+
+    def test_negative_enterprise_seats_are_rejected(self):
+        r = verify_token(
+            mint(good_payload(tier="enterprise", seats=-1)), public_key=TEST_PUB
+        )
+        self.assertFalse(r.valid)
+
+
+class TestSeatResolution(unittest.TestCase):
+    """The pure seat decision, exercised without touching disk state."""
+
+    def _lic(self, lic_id=LIC_ID, seats=3, hwids=()):
+        return License(
+            company="X",
+            tier="team" if not hwids else "team",
+            seats=seats,
+            expires="2099-01-01",
+            issuer="haql",
+            nonce=NONCE,
+            lic_id=lic_id,
+            hwids=tuple(hwids),
+        )
+
+    def test_node_locked_grant_and_deny(self):
+        lic = self._lic(hwids=[DEVICE])
+        allowed, _ = seat_resolution(lic, DEVICE, {})
+        self.assertTrue(allowed)
+        allowed, why = seat_resolution(lic, "e" * 16, {})
+        self.assertFalse(allowed)
+        self.assertIn("not a licensed seat", why)
+
+    def test_unlimited_always_allows(self):
+        lic = self._lic(seats=0)
+        allowed, why = seat_resolution(lic, DEVICE, {})
+        self.assertTrue(allowed)
+        self.assertIn("unlimited", why)
+
+    def test_an_already_bound_device_is_allowed(self):
+        bindings = {LIC_ID: {DEVICE: "2026-01-01"}}
+        allowed, why = seat_resolution(self._lic(), DEVICE, bindings)
+        self.assertTrue(allowed)
+        self.assertIn("already bound", why)
+
+    def test_a_full_license_denies_a_new_device(self):
+        bindings = {
+            LIC_ID: {
+                "11" * 8: "2026-01-01",
+                "22" * 8: "2026-01-01",
+                "33" * 8: "2026-01-01",
+            }
+        }
+        allowed, why = seat_resolution(self._lic(seats=3), DEVICE, bindings)
+        self.assertFalse(allowed)
+        self.assertIn("consumed", why)
+
+    def test_an_available_seat_is_granted(self):
+        bindings = {LIC_ID: {"11" * 8: "2026-01-01"}}
+        allowed, why = seat_resolution(self._lic(seats=3), DEVICE, bindings)
+        self.assertTrue(allowed)
+        self.assertIn("2 of 3", why)
+
+
+class TestClockRollback(unittest.TestCase):
+    """A wall clock set back past what this host already saw must not re-grant."""
+
+    def _lic(self, lic_id=LIC_ID):
+        return License(
+            company="X",
+            tier="team",
+            seats=3,
+            expires="2030-01-01",
+            issuer="haql",
+            nonce=NONCE,
+            lic_id=lic_id,
+        )
+
+    def test_no_seen_state_means_no_false_positive(self):
+        self.assertFalse(clock_rollback_detected(self._lic(), today=date(2026, 5, 1)))
+
+    def test_clock_sets_back_beyond_grace_are_detected(self):
+        state = {"max_exp": {LIC_ID: "2030-01-01"}}
+        self.assertTrue(
+            clock_rollback_detected(
+                self._lic(), today=date(2026, 1, 1), state=state
+            )
+        )
+
+    def test_a_small_setback_within_grace_is_allowed(self):
+        state = {"max_exp": {LIC_ID: "2026-05-10"}}
+        self.assertFalse(
+            clock_rollback_detected(self._lic(), today=date(2026, 5, 5), state=state)
+        )
+
+    def test_clock_just_before_grace_boundary_is_allowed(self):
+        state = {"max_exp": {LIC_ID: "2026-05-08"}}
+        self.assertFalse(
+            clock_rollback_detected(self._lic(), today=date(2026, 5, 1), state=state)
+        )
+        state = {"max_exp": {LIC_ID: "2026-05-09"}}
+        self.assertTrue(
+            clock_rollback_detected(self._lic(), today=date(2026, 5, 1), state=state)
+        )
+
+
+class TestDeviceId(unittest.TestCase):
+    def test_device_id_is_thirty_two_hex_lowercase(self):
+        self.assertTrue(_is_hex(get_device_id(), 32))
+
+    def test_env_override_is_honoured(self):
+        os.environ["HAQL_DEVICE_ID"] = "f" * 32
+        try:
+            self.assertEqual(get_device_id(), "f" * 32)
+        finally:
+            os.environ.pop("HAQL_DEVICE_ID", None)
+
+
 class TestMalformed(unittest.TestCase):
     def test_empty_string(self):
         r = verify_token("", public_key=TEST_PUB)
@@ -264,24 +561,26 @@ class TestMalformed(unittest.TestCase):
     def test_wrong_prefix(self):
         r = verify_token("XYZ1.abc.def", public_key=TEST_PUB)
         self.assertFalse(r.valid)
-        self.assertIn("expected HAQL1", r.reason)
+        self.assertIn("expected HAQL2", r.reason)
 
     def test_too_few_segments(self):
-        r = verify_token("HAQL1.onlypayload", public_key=TEST_PUB)
+        r = verify_token("HAQL2.onlypayload", public_key=TEST_PUB)
         self.assertFalse(r.valid)
 
     def test_non_base64_segments(self):
-        r = verify_token("HAQL1.!!!not-base64!!!.@@@", public_key=TEST_PUB)
+        r = verify_token("HAQL2.!!!not-base64!!!.@@@", public_key=TEST_PUB)
         self.assertFalse(r.valid)
 
     def test_payload_is_not_json(self):
-        r = verify_token(f"HAQL1.{_b64url(b'not json')}.{_b64url(bytes(64))}", public_key=TEST_PUB)
+        r = verify_token(
+            f"HAQL2.{_b64url(b'not json')}.{_b64url(bytes(64))}", public_key=TEST_PUB
+        )
         self.assertFalse(r.valid)
         self.assertIn("JSON", r.reason)
 
     def test_payload_is_a_json_array_not_an_object(self):
         r = verify_token(
-            f"HAQL1.{_b64url(b'[1,2,3]')}.{_b64url(bytes(64))}", public_key=TEST_PUB
+            f"HAQL2.{_b64url(b'[1,2,3]')}.{_b64url(bytes(64))}", public_key=TEST_PUB
         )
         self.assertFalse(r.valid)
 
@@ -302,11 +601,6 @@ class TestMalformed(unittest.TestCase):
         self.assertFalse(r.valid)
 
     def test_unknown_tier_is_rejected_even_when_signed(self):
-        """A signed license with a tier this build does not know is refused.
-
-        Silently accepting it would mean a customer pays for a tier whose
-        entitlements nobody has implemented.
-        """
         r = verify_token(mint(good_payload(tier="platinum")), public_key=TEST_PUB)
         self.assertFalse(r.valid)
         self.assertIn("unknown tier", r.reason)
@@ -326,12 +620,18 @@ class TestExpiry(unittest.TestCase):
 
     def test_expiry_is_checked_against_the_supplied_date(self):
         token = mint(good_payload(exp="2030-06-01"))
-        self.assertTrue(verify_token(token, public_key=TEST_PUB, today=date(2029, 1, 1)).valid)
-        self.assertFalse(verify_token(token, public_key=TEST_PUB, today=date(2031, 1, 1)).valid)
+        self.assertTrue(
+            verify_token(token, public_key=TEST_PUB, today=date(2029, 1, 1)).valid
+        )
+        self.assertFalse(
+            verify_token(token, public_key=TEST_PUB, today=date(2031, 1, 1)).valid
+        )
 
     def test_a_license_expiring_today_is_still_valid(self):
         r = verify_token(
-            mint(good_payload(exp="2030-06-01")), public_key=TEST_PUB, today=date(2030, 6, 1)
+            mint(good_payload(exp="2030-06-01")),
+            public_key=TEST_PUB,
+            today=date(2030, 6, 1),
         )
         self.assertTrue(r.valid, "expiry is end-of-day, not start-of-day")
 
@@ -341,7 +641,11 @@ class TestDiscovery(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
-        self._saved = {k: os.environ.get(k) for k in ("HAQL_LICENSE", "HAQL_LICENSE_FILE")}
+        self._saved = {
+            k: os.environ.get(k)
+            for k in ("HAQL_LICENSE", "HAQL_LICENSE_FILE", "HAQL_DEVICE_ID")
+        }
+        os.environ["HAQL_DEVICE_ID"] = DEVICE
 
     def tearDown(self):
         for k, v in self._saved.items():
@@ -350,9 +654,21 @@ class TestDiscovery(unittest.TestCase):
             else:
                 os.environ[k] = v
 
+    def _mint(self) -> str:
+        """A token with per-test ids, so seat/clock state never leaks between
+        tests: `check()` records expiry under `lic_id` in the real state file,
+        and a later test sharing that id would be read as a clock rollback."""
+        import secrets
+
+        return mint(
+            good_payload(
+                nonce=secrets.token_hex(16), lic_id=secrets.token_hex(16)
+            )
+        )
+
     def test_explicit_path_wins(self):
         p = self.tmp / "lic.key"
-        p.write_text(mint(good_payload()), encoding="utf-8")
+        p.write_text(self._mint(), encoding="utf-8")
         r = check(p, public_key=TEST_PUB)
         self.assertTrue(r.valid, r.reason)
         self.assertEqual(r.source, str(p))
@@ -363,14 +679,14 @@ class TestDiscovery(unittest.TestCase):
         self.assertIn("not found", r.reason)
 
     def test_env_var_carries_the_token_itself(self):
-        os.environ["HAQL_LICENSE"] = mint(good_payload())
+        os.environ["HAQL_LICENSE"] = self._mint()
         r = check(public_key=TEST_PUB)
         self.assertTrue(r.valid, r.reason)
         self.assertIn("HAQL_LICENSE", r.source)
 
     def test_env_var_file_path(self):
         p = self.tmp / "lic.key"
-        p.write_text(mint(good_payload()), encoding="utf-8")
+        p.write_text(self._mint(), encoding="utf-8")
         os.environ["HAQL_LICENSE_FILE"] = str(p)
         r = check(public_key=TEST_PUB)
         self.assertTrue(r.valid, r.reason)
@@ -388,36 +704,17 @@ class TestDiscovery(unittest.TestCase):
         r = check(public_key=TEST_PUB)
         self.assertIsInstance(r.valid, bool)
         if not r.valid:
-            # Either nothing was found, or something was found and rejected.
-            # Both are legitimate outcomes; an exception would not be.
             self.assertTrue(r.reason, "a failed check must explain itself")
 
-    def test_a_non_haql_file_at_the_default_path_is_reported_clearly(self):
-        """A wrong-format key sitting at a search path must name itself.
-
-        Finding it and saying so is correct behaviour. Silently ignoring it, or
-        crashing, would not be. This matters in practice: the build machine has
-        a ``v=1`` semicolon-format key at ``~/.haql/license.key`` belonging to a
-        different tool, which is exactly why haql-qc does not search there.
-
-        The path is passed explicitly rather than relied on via the search list,
-        so the assertion tests the reporting and not this machine's home dir.
-        """
-        p = Path.home() / ".haql" / "license.key"
-        if not p.exists() or p.read_text(encoding="utf-8").startswith("HAQL1."):
-            self.skipTest("no legacy-format key available to test against")
+    def test_a_haql1_file_at_an_explicit_path_is_refused(self):
+        p = self.tmp / "old.key"
+        p.write_text("HAQL1.abc.def", encoding="utf-8")
         r = check(p, public_key=TEST_PUB)
         self.assertFalse(r.valid)
         self.assertIn("HAQL1", r.reason)
-        self.assertIn(str(p), r.reason)
+        self.assertIn(str(p), r.reason, "a rejected file must name itself")
 
     def test_the_default_search_path_does_not_claim_a_shared_dot_directory(self):
-        """``~/.haql`` belongs to another tool on this machine.
-
-        Searching it would mean reading another program's private files and then
-        reporting its contents as a licensing failure, so the dot-directory is
-        deliberately absent from the search list.
-        """
         searched = [str(p) for p in DEFAULT_LICENSE_PATHS]
         self.assertNotIn(str(Path.home() / ".haql"), searched)
         for p in DEFAULT_LICENSE_PATHS:
@@ -427,17 +724,23 @@ class TestDiscovery(unittest.TestCase):
 class TestRevocation(unittest.TestCase):
     """Revocation needs the registry, so it is a separate explicit call."""
 
+    def _lic(self, nonce="nonce-a"):
+        return License(
+            "X", "team", 1, "2099-01-01", "haql", nonce, lic_id=LIC_ID
+        )
+
     def test_nonce_on_the_list_is_detected(self):
-        lic = License("X", "team", 1, "2099-01-01", "haql", "nonce-a")
-        self.assertTrue(check_revocations(lic, {"nonce-a"}))
+        self.assertTrue(check_revocations(self._lic(), {"nonce-a"}))
 
     def test_nonce_absent_from_the_list_is_clean(self):
-        lic = License("X", "team", 1, "2099-01-01", "haql", "nonce-a")
-        self.assertFalse(check_revocations(lic, {"nonce-b"}))
+        self.assertFalse(check_revocations(self._lic(), {"nonce-b"}))
 
     def test_empty_nonce_is_never_revoked(self):
-        lic = License("X", "team", 1, "2099-01-01", "haql", "")
-        self.assertFalse(check_revocations(lic, {"", "anything"}), "no nonce means no claim to revoke")
+        lic = self._lic(nonce="")
+        self.assertFalse(
+            check_revocations(lic, {"", "anything"}),
+            "no nonce means no claim to revoke",
+        )
 
 
 class TestEmbeddedKey(unittest.TestCase):
@@ -445,11 +748,13 @@ class TestEmbeddedKey(unittest.TestCase):
         self.assertEqual(len(EMBEDDED_PUBLIC_KEY), 32)
 
     def test_embedded_key_is_a_valid_curve_point(self):
-        """A malformed embedded key would reject every real customer."""
         _L._decode_point(EMBEDDED_PUBLIC_KEY)
 
     def test_known_tiers_are_documented(self):
         self.assertEqual(TIERS, ("desktop", "team", "enterprise"))
+
+    def test_known_products_are_documented(self):
+        self.assertEqual(PRODUCT_IDS, ("qc", "closeout", "45q", "rs", "c"))
 
 
 if __name__ == "__main__":
