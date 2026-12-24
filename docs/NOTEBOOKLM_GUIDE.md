@@ -46,11 +46,11 @@ The audit engine is standard library only. Reading spreadsheets adds one optiona
 pip install "haql-qc[xlsx]"
 ```
 
-**Licensing.** `haql-qc` is proprietary and source-available. The full Python source is published so you can read exactly what it does to your production data; commercial use requires a license key. Verification is offline and needs no network call.
+**Licensing.** `haql-qc` is open source under the MIT License and includes an optional signed license-key mechanism. Verification is offline and needs no network call.
 
 ```bash
 haql-qc --license-status                      # check status as JSON, exit 3 if invalid
-export HAQL_LICENSE='HAQL1....'               # or write to ~/.config/haql/license.key
+export HAQL_LICENSE='HAQL2....'               # or write to ~/.config/haql/license.key
 haql-qc --require-license -i data.csv -r audit.json
 ```
 
@@ -87,7 +87,7 @@ Detection never trusts the file extension alone. A `.xlsx` that is really CSV is
 
 ```json
 "source": {
-  "path": "/data/volve_daily.csv",
+  "path": "volve_daily.csv",
   "sha256": "fafbbb792d72d443c69c4071b7fbc7493ba6bf8cbcb878565a80dfdedc6101ab",
   "detected_format": "csv",
   "detection_reason": "comma-delimited text with a consistent field count",
@@ -461,6 +461,9 @@ Input
       --member PATH         file inside a .zip
       --convert PATH        write canonical CSV here and exit
       --explain             print inferred column mapping as JSON
+      --full-paths          record the absolute input path in the report
+                            instead of just the basename (off by default, so a
+                            shared report does not disclose your home dir)
 
 Schema overrides
       --well-column NAME

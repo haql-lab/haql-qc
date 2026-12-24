@@ -112,6 +112,30 @@ class TestUnitCoverageIsHonest(unittest.TestCase):
         self.assertIn("BORE_OIL_VOL", info.context["skipped_columns"])
         self.assertIn("BORE_WAT_VOL", info.context["skipped_columns"])
 
+    def test_skipped_column_note_is_dataset_level_not_a_row_defect(self):
+        """The 'unit undeclared' note is about the run, not a row. It must be
+        marked as such, in the finding and in the summary, so it cannot be
+        counted as a per-row QC015 defect."""
+        rows, cols, _rep = self._load(self.VOLVE_ROWS)
+        issues = run_all(rows, cols)
+        info = [i for i in issues if i.severity == Severity.INFO][0]
+        self.assertEqual(info.scope, "dataset")
+        self.assertIsNone(info.well_id)
+        self.assertIsNone(info.date)
+        self.assertEqual(info.source_row, 0)
+
+        rep = AuditReport(
+            tool="haql-qc",
+            tool_version="0.0.0",
+            input_path="x",
+            input_sha256="y",
+            run_started="z",
+        )
+        rep.extend(issues)
+        by_scope = rep.summary()["by_scope"]
+        self.assertEqual(by_scope["dataset"], 1)
+        self.assertGreaterEqual(by_scope["row"], 0)
+
     def test_declared_unit_converts_before_comparing(self):
         """Declaring Sm3 must compare 30,000 Sm3/d against a bbl/d ceiling."""
         rows, cols, _rep = self._load(self.VOLVE_ROWS)
@@ -1394,6 +1418,68 @@ class TestInteractiveLicenseActivation(unittest.TestCase):
             self.assertEqual(code, 0, out_txt)
             self.assertNotIn("Paste your license", out_txt)
             self.assertFalse(default_paths[0].exists())
+
+
+class TestDateParsing(unittest.TestCase):
+    """Dates are the one field every export gets wrong in a different way.
+
+    The reader must accept the shapes real files ship and must flag a row only
+    when the date is genuinely blank or unparseable -- never because a
+    well-formed year happened to be written with two digits.
+    """
+
+    def test_two_digit_english_month_year(self):
+        from haql_qc.loader import normalise_date
+
+        self.assertEqual(normalise_date("16-Jan-14"), "2014-01-16")
+        self.assertEqual(normalise_date("16-Jan-2014"), "2014-01-16")
+
+    def test_iso_and_slash_forms(self):
+        from haql_qc.loader import normalise_date
+
+        self.assertEqual(normalise_date("2014-01-16"), "2014-01-16")
+        self.assertEqual(normalise_date("2014/01/16"), "2014-01-16")
+
+    def test_blank_is_unparseable(self):
+        from haql_qc.loader import normalise_date
+
+        self.assertIsNone(normalise_date(""))
+        self.assertIsNone(normalise_date("   "))
+        self.assertIsNone(normalise_date(None))
+
+    def test_garbage_is_unparseable(self):
+        from haql_qc.loader import normalise_date
+
+        self.assertIsNone(normalise_date("not-a-date"))
+        self.assertIsNone(normalise_date("16-Foo-14"))
+
+    def test_two_digit_year_pivot_is_the_documented_one(self):
+        """00-68 -> 2000-2068; 69-99 -> 1969-1999, stated, not inferred."""
+        from haql_qc.loader import TWO_DIGIT_YEAR_PIVOT, normalise_date
+
+        self.assertEqual(TWO_DIGIT_YEAR_PIVOT, (1969, 2068))
+        self.assertEqual(normalise_date("01-Jan-00"), "2000-01-01")
+        self.assertEqual(normalise_date("01-Jan-68"), "2068-01-01")
+        self.assertEqual(normalise_date("01-Jan-69"), "1969-01-01")
+        self.assertEqual(normalise_date("01-Jan-99"), "1999-01-01")
+
+    def test_volve_style_date_is_not_a_missing_date_finding(self):
+        rows, cols, rep, issues = run(["A-1,16-Jan-14,100,10,50,1000,30"])
+        self.assertNotIn("QC002_MISSING_DATE", ids(issues))
+
+    def test_qc002_quotes_the_offending_cell(self):
+        rows, cols, rep, issues = run(["A-1,not-a-date,100,10,50,1000,30"])
+        qc002 = [i for i in issues if i.rule_id == "QC002_MISSING_DATE"]
+        self.assertEqual(len(qc002), 1)
+        self.assertEqual(qc002[0].observed, "not-a-date")
+        self.assertEqual(qc002[0].original_value, "not-a-date")
+        self.assertEqual(qc002[0].scope, "row")
+
+    def test_qc002_fires_on_a_blank_cell(self):
+        rows, cols, rep, issues = run(["A-1,,100,10,50,1000,30"])
+        qc002 = [i for i in issues if i.rule_id == "QC002_MISSING_DATE"]
+        self.assertEqual(len(qc002), 1)
+        self.assertEqual(qc002[0].observed, "")
 
 
 if __name__ == "__main__":

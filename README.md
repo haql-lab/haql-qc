@@ -41,13 +41,13 @@ pip install "haql-qc[xlsx]"
 
 ## License
 
-haql-qc is proprietary and source-available. The full Python source is published
-so you can read exactly what the tool does to your production data, and running
-it requires a license key issued by the vendor. To use it:
+haql-qc is open source under the MIT License. The package also supports optional
+signed license tokens for commercial editions; a token can be supplied via the
+environment or a key file. To use an issued token:
 
 ```bash
 haql-qc --license-status           # checks $HAQL_LICENSE, then ~/.config/haql/license.key
-export HAQL_LICENSE='HAQL1....'    # or write the token to ~/.config/haql/license.key
+export HAQL_LICENSE='HAQL2....'    # or write the token to ~/.config/haql/license.key
 haql-qc --require-license -i production.csv -r audit.json
 ```
 
@@ -236,8 +236,8 @@ excluded from numeric parse-rate profiling, so a column that is 75% numeric and
 
 ## Licensing
 
-haql-qc is proprietary. A license is a single signed token, three dot-separated
-base64url segments: `HAQL1.<payload>.<signature>`. The payload names the
+haql-qc is MIT-licensed and includes an optional license-token mechanism. A token is a single signed token, three dot-separated
+base64url segments: `HAQL2.<payload>.<signature>`. The payload names the
 customer, tier, seats, and expiry; the signature is Ed25519 over those exact
 bytes, checked against the public key built into the package.
 
@@ -307,6 +307,13 @@ haql-qc -i production.csv --format jsonl -r audit.jsonl \
 
 The report embeds `input.sha256`, `tool_version`, `ruleset_version`, the full
 runtime config, and per-rule and per-severity counts.
+
+By default the report names the audited file by its **basename** only, never the
+absolute path, so a report you share with a partner, a filing, or an auditor
+does not disclose your home directory or user name. The `sha256` is the durable
+identifier: it pins the exact bytes regardless of where they live. Pass
+`--full-paths` when you need the resolved absolute path instead, for local
+debugging.
 
 `ruleset_version` is separate from the package version and is bumped whenever a
 rule changes what it fires on or claims — `QC010` gaining produced water,
@@ -389,7 +396,7 @@ python -m unittest discover -s tests -v
 
 ## License
 
-Proprietary, source-available. See [`LICENSE`](LICENSE).
+MIT. See [`LICENSE`](LICENSE).
 
 A full narrative guide to what the tool does, how its rules behave, and how to
 read its output is in [`docs/NOTEBOOKLM_GUIDE.md`](docs/NOTEBOOKLM_GUIDE.md).

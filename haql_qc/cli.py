@@ -15,6 +15,7 @@ from pathlib import Path
 from . import __version__
 from ._version import RULESET_VERSION
 from .loader import LoadError, load_production_csv
+from .paths import display_path
 from .period import PeriodError, load_period_csv
 from .rules import RULE_META, RULES, run_all
 from .units import UNIT_TOKENS, normalise_unit_token
@@ -148,6 +149,16 @@ def main(argv: list[str] | None = None) -> int:
         "--input",
         "-i",
         help="production CSV (required unless --list-rules)",
+    )
+    p.add_argument(
+        "--full-paths",
+        action="store_true",
+        help=(
+            "write the resolved absolute input path into the report instead of "
+            "just the basename. Off by default so a report shared with a "
+            "partner, a filing or an auditor does not disclose the operator's "
+            "home directory or user name."
+        ),
     )
     p.add_argument(
         "--well-column",
@@ -447,6 +458,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 sheet=args.sheet,
                 member=args.member,
+                full_paths=args.full_paths,
             )
         except IngestError as e:
             return _fail(str(e))
@@ -491,6 +503,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 sheet=args.sheet,
                 member=args.member,
+                full_paths=args.full_paths,
             )
         except IngestError as e:
             return _fail(str(e))
@@ -520,7 +533,7 @@ def main(argv: list[str] | None = None) -> int:
         report = AuditReport(
             tool=TOOL,
             tool_version=__version__,
-            input_path=str(input_path.resolve()),
+            input_path=display_path(input_path, full_paths=args.full_paths),
             input_sha256=sha256_file(input_path),
             run_started=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             ruleset_version=RULESET_VERSION,
@@ -537,6 +550,7 @@ def main(argv: list[str] | None = None) -> int:
                 input_path,
                 well_column=args.well_column,
                 date_column=args.date_column,
+                full_paths=args.full_paths,
             )
         except LoadError as e:
             return _fail(str(e))

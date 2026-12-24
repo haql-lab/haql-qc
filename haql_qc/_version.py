@@ -41,10 +41,30 @@ The two numbers are deliberately different things:
     github.com/haql, an account that does not belong to us, so the links on
     PyPI were dead on arrival. Corrected to No1MLEngineer/haql-qc. No code
     changed, so the ruleset stays put and a 0.4.0 report still reads the same.
+
+    1.3.0 -- QC002 stops firing on two-digit English-month years
+    (``16-Jan-14``). The reader now accepts ``%d-%b-%y`` alongside
+    ``%d-%b-%Y`` and resolves the two-digit ambiguity by a stated pivot, so a
+    well-formed Volve-style export no longer reports every row as a missing
+    date. QC002's ``observed`` now quotes the offending raw cell instead of an
+    empty field. QC015's "column skipped, unit undeclared" note is now marked
+    ``scope="dataset"`` (schema and summary carry a ``by_scope`` split) so it
+    can no longer be read as a per-row defect. The finding count changes for any
+    export with two-digit years, so the ruleset version moves.
+
+    0.5.0 -- the tool version moves with the fixes above, plus the privacy fix:
+    the report now names the audited file by basename (with the sha256) rather
+    than the resolved absolute path, so a shared report no longer discloses the
+    operator's home directory or user name. ``--full-paths`` restores the old
+    absolute-path behaviour. Also fixed the schema mapper so
+    ``needs_confirmation`` returns the inferred roles the mapper would like a
+    human to confirm, not the verified/high-confidence ones it already trusts.
+    This changes the bytes of the report, not which findings fire, so the
+    ruleset version does not move.
 """
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
-RULESET_VERSION = "1.2.0"
+RULESET_VERSION = "1.3.0"
 
 TOOL = "haql-qc"

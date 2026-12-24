@@ -378,6 +378,28 @@ class TestSchemaMapping(unittest.TestCase):
         self.assertEqual(r.well_column, "Date")
         self.assertTrue(r.schema.roles["well"].verified)
 
+    def test_needs_confirmation_is_the_inferred_roles_not_the_named_ones(self):
+        """The report must list what a human still has to confirm -- the roles
+        the mapper inferred -- and not the ones a person already settled by
+        naming them. Inverting the two hides exactly the inference worth
+        checking, and reads as if the confident roles were still open."""
+        r = ingest_file(write_csv(tmpdir()),
+                        well_column="WELLBORE", date_column="Date")
+        need = {a.role for a in r.schema.needs_confirmation}
+        self.assertEqual(need, {"oil", "water", "gas"})
+        self.assertNotIn("well", need)
+        self.assertNotIn("date", need)
+
+    def test_high_confidence_inferred_roles_stay_out_of_confirmation(self):
+        """A role matched at high confidence is trusted on its evidence. With
+        nothing named by the operator the well and date roles are still only
+        inferred, but at high confidence, so they too stay out of the list."""
+        r = ingest_file(write_csv(tmpdir()))
+        self.assertFalse(r.schema.roles["well"].verified)
+        self.assertEqual(r.schema.roles["well"].confidence, "high")
+        need = {a.role for a in r.schema.needs_confirmation}
+        self.assertEqual(need, {"oil", "water", "gas"})
+
     def test_manifest_records_the_source_and_its_hash(self):
         p = write_csv(tmpdir())
         m = ingest_file(p).manifest()
@@ -520,9 +542,17 @@ class TestRulesRunOnAnything(unittest.TestCase):
         """A report that cannot be traced to the file it audited is not evidence."""
         p = write_csv(tmpdir())
         _rows, _cols, report = load_any(p)
-        self.assertEqual(report.config["ingest"]["source"]["path"], str(p.resolve()))
+        # Default: basename only, so a shared report does not leak the
+        # operator's home directory. The sha256 is the durable identifier.
+        self.assertEqual(report.config["ingest"]["source"]["path"], p.name)
         self.assertEqual(report.config["ingest"]["source"]["detected_format"], CSV)
         self.assertIn("schema", report.config["ingest"])
+
+    def test_load_any_full_paths_records_the_absolute_path(self):
+        p = write_csv(tmpdir())
+        _rows, _cols, report = load_any(p, full_paths=True)
+        self.assertEqual(report.input_path, str(p.resolve()))
+        self.assertEqual(report.config["ingest"]["source"]["path"], str(p.resolve()))
 
     def test_load_any_refuses_when_no_well_column_can_be_found(self):
         header = ["alpha", "beta", "gamma"]

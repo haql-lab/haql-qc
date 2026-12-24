@@ -162,9 +162,25 @@ class TestExplainFlag(unittest.TestCase):
         report = d / "audit.json"
         run("--ingest", "-i", str(src), "-r", str(report))
         payload = json.loads(report.read_text())
-        self.assertEqual(payload["input"]["path"], str(src.resolve()))
+        # The default is the basename, so a shared report does not carry the
+        # operator's home directory; the hash is what pins the bytes.
+        self.assertEqual(payload["input"]["path"], src.name)
+        self.assertEqual(
+            payload["config"]["ingest"]["source"]["path"], src.name
+        )
         self.assertEqual(
             payload["config"]["ingest"]["source"]["sha256"], payload["input"]["sha256"]
+        )
+
+    def test_full_paths_opt_in_restores_the_absolute_path(self):
+        d = workdir()
+        src = write_csv(d)
+        report = d / "audit.json"
+        run("--ingest", "--full-paths", "-i", str(src), "-r", str(report))
+        payload = json.loads(report.read_text())
+        self.assertEqual(payload["input"]["path"], str(src.resolve()))
+        self.assertEqual(
+            payload["config"]["ingest"]["source"]["path"], str(src.resolve())
         )
 
 

@@ -138,11 +138,17 @@ class SchemaMap:
 
     @property
     def needs_confirmation(self) -> list[RoleAssignment]:
-        """Assignments a person should look at before trusting the report."""
+        """Assignments a person should look at before trusting the report.
+
+        The roles the mapper worked out for itself, as opposed to the ones it
+        was told. ``verified`` is set when a person names the column, and a
+        high-confidence match is trusted on its evidence, so what is left is
+        everything still resting on an inference a human should sign off.
+        """
         return [
             a
             for a in self.roles.values()
-            if a.verified or _RANK[a.confidence] >= _RANK[HIGH]
+            if not a.verified and _RANK[a.confidence] < _RANK[HIGH]
         ]
 
     def to_dict(self) -> dict:

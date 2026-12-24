@@ -97,10 +97,10 @@ def r002_missing_date(
                     message="date missing or unparseable",
                     source_row=r.line,
                     column="date",
-                    observed=r.raw.get("date", ""),
+                    observed=r.date_raw,
                     expected="ISO-8601 date",
                     suggestion="re-export with ISO-8601 dates",
-                    original_value=r.raw.get("date", ""),
+                    original_value=r.date_raw,
                 )
             )
     return out
@@ -626,16 +626,17 @@ def r015_implausible(
         out.append(
             Issue(
                 rule_id="QC015_IMPLAUSIBLE_RATE",
-                well_id="",
-                date="",
+                scope="dataset",
+                well_id=None,
+                date=None,
                 severity=Severity.INFO,
                 message=(
                     f"{len(uncovered)} column(s) skipped for plausibility: unit not "
                     f"declared, so readings were not converted to a comparable unit"
                 ),
                 source_row=0,
-                column=",".join(sorted(uncovered)),
-                observed=",".join(sorted(uncovered)),
+                column=None,
+                observed=len(uncovered),
                 expected="declare a unit, e.g. --declare-unit BORE_OIL_VOL=Sm3",
                 suggestion="add --declare-unit <COLUMN>=<UNIT> to cover these columns",
                 original_value=None,

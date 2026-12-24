@@ -14,8 +14,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .schema import AuditReport, Severity
 from ._version import RULESET_VERSION, TOOL, __version__
+from .paths import display_path
+from .schema import AuditReport, Severity
 
 TOOL_VERSION = __version__
 
@@ -35,6 +36,15 @@ class Row:
     raw: dict[str, str]
     well_id: str | None
     date: str | None
+    date_raw: str = ""
+    """The date cell exactly as it appeared in the file.
+
+    Kept separate from ``raw`` because the caller names the date column
+    (``--date-column``), so its key is not known to the rules. QC002 quotes this
+    verbatim, so a finding shows the string that actually failed to parse rather
+    than an empty field.
+    """
+
     values: dict[str, float | None] = field(default_factory=dict)
     clean: dict[str, Any] = field(default_factory=dict)
     invalid_numeric: set[str] = field(default_factory=set)
@@ -142,12 +152,30 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+TWO_DIGIT_YEAR_PIVOT = (1969, 2068)
+"""Range a bare ``%y`` year is read into, stated explicitly.
+
+The reader accepts both four-digit (``%d-%b-%Y``) and two-digit
+(``%d-%b-%y``) years. A two-digit year is ambiguous, so the ambiguity is
+resolved by a fixed pivot rather than left to the platform: ``00``-``68`` map to
+``2000``-``2068`` and ``69``-``99`` map to ``1969``-``1999``. This is the same
+rule ``strptime``/POSIX use, and it is stated here so a reviewer can read it off
+the code instead of inferring it from a sample. It only matters for dates before
+1969 or after 2068, neither of which a daily production export contains.
+"""
+
+
 def normalise_date(value: Any) -> str | None:
     """Best-effort date normalisation. Returns None if unparseable.
 
     Accepts real date/datetime objects as well as strings: spreadsheet exports
     hand back typed cells, and a datetime silently normalising to None would
     turn a good row into a QC002 finding.
+
+    Recognised string shapes include ISO-8601, ``%Y/%m/%d``, ``%d.%m.%Y``,
+    ``%m/%d/%Y``, and English month names with either a four-digit
+    (``16-Jan-2014``) or two-digit (``16-Jan-14``) year. See
+    :data:`TWO_DIGIT_YEAR_PIVOT` for how a two-digit year is read.
     """
     if value is None:
         return None
@@ -163,7 +191,7 @@ def normalise_date(value: Any) -> str | None:
             return _date(int(v[:4]), int(v[5:7]), int(v[8:10])).isoformat()
         except ValueError:
             return None
-    for fmt in ("%Y/%m/%d", "%d.%m.%Y", "%m/%d/%Y", "%d-%b-%Y", "%b %d %Y"):
+    for fmt in ("%Y/%m/%d", "%d.%m.%Y", "%m/%d/%Y", "%d-%b-%Y", "%d-%b-%y", "%b %d %Y"):
         try:
             return datetime.strptime(v, fmt).date().isoformat()
         except ValueError:
@@ -241,6 +269,7 @@ def load_production_csv(
     report: AuditReport | None = None,
     well_column: str = "well_id",
     date_column: str = "date",
+    full_paths: bool = False,
 ) -> tuple[list[Row], list[str], AuditReport]:
     """Read a production CSV into Rows plus the report skeleton.
 
@@ -256,7 +285,7 @@ def load_production_csv(
     report = report or AuditReport(
         tool=TOOL,
         tool_version=TOOL_VERSION,
-        input_path=str(path.resolve()),
+        input_path=display_path(path, full_paths=full_paths),
         input_sha256=sha256_file(path),
         run_started=_now(),
         ruleset_version=RULESET_VERSION,
@@ -319,7 +348,13 @@ def load_production_csv(
             if well:
                 wells.add(well)
 
-            row = Row(line=line, raw=cleaned_raw, well_id=well, date=date)
+            row = Row(
+                line=line,
+                raw=cleaned_raw,
+                well_id=well,
+                date=date,
+                date_raw=cleaned_raw.get(date_column, ""),
+            )
             identity = (well_column, date_column)
             values = row.values
             invalid = row.invalid_numeric

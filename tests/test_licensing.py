@@ -23,6 +23,7 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 from datetime import date
 from pathlib import Path
 
@@ -514,7 +515,12 @@ class TestClockRollback(unittest.TestCase):
         )
 
     def test_no_seen_state_means_no_false_positive(self):
-        self.assertFalse(clock_rollback_detected(self._lic(), today=date(2026, 5, 1)))
+        with unittest.mock.patch(
+            "haql_qc.licensing.load_license_state", return_value={}
+        ):
+            self.assertFalse(
+                clock_rollback_detected(self._lic(), today=date(2026, 5, 1))
+            )
 
     def test_clock_sets_back_beyond_grace_are_detected(self):
         state = {"max_exp": {LIC_ID: "2030-01-01"}}

@@ -65,6 +65,17 @@ class Issue:
     source_row: int
     """1-indexed line in the input file, header included. Traceable by hand."""
 
+    scope: str = "row"
+    """Whether the finding is about one row or the dataset as a whole.
+
+    ``"row"`` (default) is a defect on a specific input record: ``well_id``,
+    ``date`` and ``source_row`` all point at it. ``"dataset"`` is a finding
+    about the run itself (e.g. QC015 could not cover columns whose unit the file
+    never declared); it has no single row, so ``source_row`` is 0 and
+    ``well_id``/``date`` are null. The summary counts the two separately so a
+    dataset-level note cannot be mistaken for a per-row defect.
+    """
+
     column: str | None = None
     observed: Any = None
     expected: str | None = None
@@ -131,6 +142,12 @@ class AuditReport:
             out[i.severity.value] += 1
         return out
 
+    def by_scope(self) -> dict[str, int]:
+        out = {"row": 0, "dataset": 0}
+        for i in self.issues:
+            out[i.scope] = out.get(i.scope, 0) + 1
+        return out
+
     def summary(self) -> dict[str, Any]:
         return {
             "rows_read": self.rows_read,
@@ -138,6 +155,7 @@ class AuditReport:
             "issue_count": len(self.issues),
             "by_severity": self.by_severity(),
             "by_rule": self.by_rule(),
+            "by_scope": self.by_scope(),
             "auto_correctable": sum(1 for i in self.issues if i.auto_correctable),
             "corrections_applied": sum(
                 1 for i in self.issues if i.correction is Correction.APPLIED

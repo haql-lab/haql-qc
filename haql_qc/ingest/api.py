@@ -18,6 +18,7 @@ from typing import Any
 
 from .._version import TOOL, __version__
 from ..loader import sha256_file
+from ..paths import display_path
 from . import sniff
 from .schema_map import SchemaMap, map_schema
 from .sniff import Detection
@@ -38,6 +39,8 @@ class IngestResult:
     table: Table
     role_overrides: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    full_paths: bool = False
+    """Whether ``source.path`` carries the absolute path or only the basename."""
 
     @property
     def well_column(self) -> str | None:
@@ -68,7 +71,7 @@ class IngestResult:
             "tool": TOOL,
             "tool_version": __version__,
             "source": {
-                "path": str(self.source_path),
+                "path": display_path(self.source_path, full_paths=self.full_paths),
                 "sha256": self.source_sha256,
                 "detected_format": self.detection.format,
                 "detection_reason": self.detection.reason,
@@ -108,6 +111,7 @@ def ingest_file(
     sheet: str | None = None,
     member: str | None = None,
     max_rows: int | None = None,
+    full_paths: bool = False,
 ) -> IngestResult:
     """Convert any supported production export into canonical CSV.
 
@@ -184,6 +188,7 @@ def ingest_file(
         source_sha256=sha256_file(path),
         table=data,
         warnings=warnings,
+        full_paths=full_paths,
     )
 
 
@@ -213,6 +218,7 @@ def load_any(
     sheet: str | None = None,
     member: str | None = None,
     limits: bool = True,
+    full_paths: bool = False,
 ) -> tuple[Any, str, Any]:
     """Read any supported file straight into loader Rows.
 
@@ -235,6 +241,7 @@ def load_any(
         unit_declarations=unit_declarations,
         sheet=sheet,
         member=member,
+        full_paths=full_paths,
     )
 
     table = result.table
@@ -258,7 +265,7 @@ def load_any(
     report = AuditReport(
         tool=TOOL,
         tool_version=__version__,
-        input_path=str(Path(path).resolve()),
+        input_path=display_path(path, full_paths=full_paths),
         input_sha256=result.source_sha256,
         run_started=datetime.now(timezone.utc).isoformat(timespec="seconds"),
     )
@@ -288,12 +295,14 @@ def load_any(
             from ..period import month_end_date
 
             date = month_end_date(raw.get(yr_col), raw.get(mo_col))
+            date_raw = f"{raw.get(yr_col, '')}-{raw.get(mo_col, '')}".strip("-")
         else:
             from ..loader import normalise_date
 
-            date = normalise_date(raw.get(date_col, ""))
+            date_raw = raw.get(date_col, "")
+            date = normalise_date(date_raw)
 
-        row = Row(line=line, raw=raw, well_id=well, date=date)
+        row = Row(line=line, raw=raw, well_id=well, date=date, date_raw=date_raw)
         skip = {well_col, date_col, yr_col, mo_col}
         for k, v in raw.items():
             if k in skip:
