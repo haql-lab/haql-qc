@@ -39,7 +39,7 @@ The two numbers are deliberately different things:
 
     0.4.1 -- metadata only. 0.4.0 shipped with project URLs pointing at
     github.com/haql, an account that does not belong to us, so the links on
-    PyPI were dead on arrival. Corrected to No1MLEngineer/haql-qc. No code
+    PyPI were dead on arrival. Corrected to haql-lab/haql-qc. No code
     changed, so the ruleset stays put and a 0.4.0 report still reads the same.
 
     1.3.0 -- QC002 stops firing on two-digit English-month years

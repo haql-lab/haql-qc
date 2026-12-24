@@ -123,7 +123,7 @@ The fastest way to invalidate or confirm all four is not more research. It is fi
 
 Not pricing problems. Existence problems.
 
-1. ~~**No LICENSE file.**~~ **Resolved.** A proprietary, source-available `LICENSE` now exists, and `pyproject.toml` declares `license = { file = "LICENSE" }` with the `License :: Other/Proprietary License` classifier. The earlier Apache-2.0 metadata was the error, not the position; nothing ever granted Apache-2.0.
+1. ~~**No LICENSE file.**~~ **Resolved.** The project is open-source under the MIT license: a `LICENSE` file is present, and `pyproject.toml` declares `license = { file = "LICENSE" }` with the `License :: OSI Approved :: MIT License` classifier.
 2. ~~**No payment or license enforcement wired into haql-qc.**~~ **Resolved.** `haql_qc/licensing.py` verifies signed `HAQL2.<payload>.<signature>` tokens (company, tier, seats, expiry) offline against an embedded Ed25519 public key, and `--require-license` enforces them. HAQL1 tokens are refused with a pointer to HAQL2. Payment/wire-up of a key-issuing process is still an operational task, not a code gap.
 3. **Volve data terms unresolved.** You can describe Volve as validation evidence. You cannot bundle it, redistribute it, or ship it as a sample dataset.
 4. **One field validated.** Volve, 15,634 rows, 7 wells. Every "proven in production" claim rests on a single public dataset.
@@ -132,8 +132,8 @@ Not pricing problems. Existence problems.
 
 ## Recommended sequence
 
-1. ~~Fix the LICENSE and `pyproject.toml` metadata this week.~~ **Done** — proprietary `LICENSE` plus matching metadata.
-2. Write a plain `LICENSE` decision for each `haql-*` project rather than leaving all sixteen ambiguous.
+1. ~~Fix the LICENSE and `pyproject.toml` metadata this week.~~ **Done** — MIT `LICENSE` plus matching metadata.
+2. ~~Write a plain `LICENSE` decision for each `haql-*` project rather than leaving all sixteen ambiguous.~~ **Done** — all haql libraries are MIT.
 3. ~~Wire the existing license verifier into haql-qc so tiers are enforceable.~~ **Done** — HAQL2 verification with `--require-license`.
 4. Get the monthly loader onto raw input, then re-verify.
 5. Run the five conversations. Use them to set the real numbers.

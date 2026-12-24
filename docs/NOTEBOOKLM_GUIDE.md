@@ -493,7 +493,7 @@ Other
       --version             print tool and ruleset version
 ```
 
-**Links** — source: `github.com/No1MLEngineer/haql-qc` · package: `pypi.org/project/haql-qc` · terms: `LICENSE` in the repository
+**Links** — source: `github.com/haql-lab/haql-qc` · package: `pypi.org/project/haql-qc` · terms: `LICENSE` in the repository
 
 ---
 
